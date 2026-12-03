@@ -589,7 +589,8 @@ def apply_patch(sections, fields, patch, base_sha):
             name = f"quick_reference.{key}"
             try:
                 line = _one_line(value, name, QUICK_REF_MAX_CHARS)
-                _header_value(name, line)
+                # Dependencies appear only in the table, where the frontmatter delimiter is safe.
+                _header_value(name, line.replace('---', ' ') if key == 'dependencies' else line)
                 line.encode('utf-8')
             except (PatchError, UnsafeHeader, UnicodeEncodeError):
                 skipped.append(name)
