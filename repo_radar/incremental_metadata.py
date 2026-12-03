@@ -399,6 +399,7 @@ def _code_lines(lines):
             flags.append(True)
     return flags, fence is not None
 QUICK_REF_FIELDS = ('type', 'language', 'framework', 'database', 'apis', 'port', 'dependencies')
+QUICK_REF_MAX_CHARS = 1000
 
 
 class PatchError(Exception):
@@ -576,6 +577,7 @@ def apply_patch(sections, fields, patch, base_sha):
     changes = patch.get('fields', {}) or {}
     if not isinstance(changes, dict) or set(changes) - {'brief', 'quick_reference', 'related_repos'}:
         raise PatchError("fields may only change brief, quick_reference and related_repos")
+    skipped = []
     if 'brief' in changes:
         new_fields['brief'] = _one_line(changes['brief'], 'brief', 400)
     if 'quick_reference' in changes:
@@ -583,7 +585,11 @@ def apply_patch(sections, fields, patch, base_sha):
         if not isinstance(quick, dict) or set(quick) - set(QUICK_REF_FIELDS):
             raise PatchError(f"quick_reference may only contain {', '.join(QUICK_REF_FIELDS)}")
         for key, value in quick.items():
-            new_fields['quick_reference'][key] = _one_line(value, f"quick_reference.{key}", 300)
+            name = f"quick_reference.{key}"
+            try:
+                new_fields['quick_reference'][key] = _one_line(value, name, QUICK_REF_MAX_CHARS)
+            except PatchError:
+                skipped.append(name)
     if 'related_repos' in changes:
         related = changes['related_repos']
         if not isinstance(related, list) or len(related) > 30:
@@ -592,6 +598,11 @@ def apply_patch(sections, fields, patch, base_sha):
     note = patch.get('coverage_note')
     if note is not None and not isinstance(note, str):
         raise PatchError("coverage_note must be a string")
+    if skipped:
+        # All known field names fit before the model note, which may be shortened below.
+        warning = (f"Skipped {', '.join(skipped)}: expected a single non-empty line "
+                   f"of at most {QUICK_REF_MAX_CHARS:,} characters.")
+        note = f"{warning} {note}" if note else warning
     return analysis, new_fields, (' '.join(note.split())[:300] if note else None)
 
 
