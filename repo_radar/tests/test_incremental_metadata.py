@@ -1404,6 +1404,52 @@ def test_an_editor_answer_in_a_code_fence_lands_and_prose_alone_still_fails(monk
         im.parse_answer(two)
 
 
+@pytest.mark.parametrize(('dependencies', 'expected_dependencies'), [
+    ('\ud800', 'Stripe'),
+    ('Stripe\u2028Redis', 'Stripe'),
+    ('acme---sdk', 'acme---sdk'),
+], ids=['surrogate', 'unicode-line-break', 'table-delimiter'])
+def test_daily_update_keeps_long_quick_reference_values_and_skips_bad_edits(
+        monkeypatch, tmp_path, dependencies, expected_dependencies):
+    repo, _base, pristine = setup_pristine(monkeypatch, tmp_path)
+    provider = Provider(monkeypatch)
+    port = '8080 ' * 86 + '443'  # 433 characters, like the port line that stopped telehealth's update
+    old = im.load_document(pristine, 'app-abc1234')
+    repo.write('src/m0.py', 'ports_changed = True\n')
+    repo.commit()
+    provider.replies = [note(), answer({'base_document_sha256': old.sha256,
+                                        'fields': {'quick_reference': {'port': port}}})]
+    with PreflightSession() as session:
+        outcome = update(pristine, repo, session)
+    assert outcome.status == 'published', outcome
+    old = im.load_document(pristine, 'app-abc1234')
+    assert old.info['port'] == port
+
+    repo.write('src/m0.py', 'webhooks_enabled = True\n')
+    repo.commit()
+    overview = im.split_sections(im._analysis_of(old))[0]
+    model_note = 'Checked the changed source. ' * 12
+    provider.replies = [note(), answer({
+        'base_document_sha256': old.sha256,
+        'sections': [{'op': 'replace', 'id': overview.id, 'expected_sha256': overview.sha256,
+                      'content': '## Overview\nA payments API with webhooks.\n'}],
+        'fields': {'quick_reference': {'port': '8080 --- admin', 'dependencies': dependencies, 'apis': 'REST, webhooks'}},
+        'coverage_note': model_note,
+    })]
+    with PreflightSession() as session:
+        outcome = update(pristine, repo, session)
+    assert outcome.status == 'published', outcome
+    new = im.load_document(pristine, 'app-abc1234')
+    assert new.info['port'] == port and new.info['apis'] == 'REST, webhooks'
+    assert im.current_fields(new)['quick_reference']['dependencies'] == expected_dependencies
+    assert 'A payments API with webhooks.' in new.text
+    coverage = new.info['coverage_note']
+    assert 'quick_reference.port' in coverage
+    assert ('quick_reference.dependencies' in coverage) == (dependencies != expected_dependencies)
+    assert 'single non-empty line' in coverage and 'Checked the changed source.' in coverage
+    assert '8080 --- admin' not in coverage and len(coverage) <= 300
+
+
 @pytest.mark.parametrize('case', ['unused', 'collision', 'reference', 'extra key', 'surrogate key', 'surrogate content',
                                   'surrogate replace id', 'largest shape', 'list replace id', 'dict after'])
 def test_insert_label_is_ignored_without_becoming_a_section_reference(monkeypatch, tmp_path, case):

@@ -134,7 +134,8 @@ An insert has exactly "op", "after" and "content": it never names or assigns an 
 one of the document's original section ids or "start", and no edit in the same patch can refer to a section another
 one inserts. Use "after": "start" to insert before the first section. Replacement and inserted content starts with a
 Markdown heading. Put only changed values in "fields". If nothing needs to change, return an empty
-"sections" list."""
+"sections" list.
+""" f"""Each quick_reference value must be a single non-empty line of at most {im.QUICK_REF_MAX_CHARS:,} characters."""
 
 # One result in the tree: its id, the pieces it covers (app-owned), the file ids it may name (diff only),
 # its validated note (diff only) and its text.
