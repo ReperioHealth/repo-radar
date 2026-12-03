@@ -1404,13 +1404,14 @@ def test_an_editor_answer_in_a_code_fence_lands_and_prose_alone_still_fails(monk
         im.parse_answer(two)
 
 
-@pytest.mark.parametrize(('dependencies', 'expected_dependencies'), [
-    ('\ud800', 'Stripe'),
-    ('Stripe\u2028Redis', 'Stripe'),
-    ('acme---sdk', 'acme---sdk'),
-], ids=['surrogate', 'unicode-line-break', 'table-delimiter'])
+@pytest.mark.parametrize(('dependencies', 'expected_dependencies', 'note_separator'), [
+    ('\ud800', 'Stripe', ' --- '),
+    ('Stripe\u2028Redis', 'Stripe', '\x00'),
+    ('acme---sdk', 'acme---sdk', '\ud800'),
+    ('x' * 1001, 'Stripe', ' '),
+], ids=['surrogate', 'unicode-line-break', 'table-delimiter', 'over-limit'])
 def test_daily_update_keeps_long_quick_reference_values_and_skips_bad_edits(
-        monkeypatch, tmp_path, dependencies, expected_dependencies):
+        monkeypatch, tmp_path, dependencies, expected_dependencies, note_separator):
     repo, _base, pristine = setup_pristine(monkeypatch, tmp_path)
     provider = Provider(monkeypatch)
     port = '8080 ' * 86 + '443'  # 433 characters, like the port line that stopped telehealth's update
@@ -1428,7 +1429,7 @@ def test_daily_update_keeps_long_quick_reference_values_and_skips_bad_edits(
     repo.write('src/m0.py', 'webhooks_enabled = True\n')
     repo.commit()
     overview = im.split_sections(im._analysis_of(old))[0]
-    model_note = 'Checked the changed source. ' * 12
+    model_note = f'Checked{note_separator}the changed source. ' * 12
     provider.replies = [note(), answer({
         'base_document_sha256': old.sha256,
         'sections': [{'op': 'replace', 'id': overview.id, 'expected_sha256': overview.sha256,
@@ -1447,6 +1448,7 @@ def test_daily_update_keeps_long_quick_reference_values_and_skips_bad_edits(
     assert 'quick_reference.port' in coverage
     assert ('quick_reference.dependencies' in coverage) == (dependencies != expected_dependencies)
     assert 'single non-empty line' in coverage and 'Checked the changed source.' in coverage
+    assert coverage.isprintable() and '---' not in coverage
     assert '8080 --- admin' not in coverage and len(coverage) <= 300
 
 
@@ -2956,7 +2958,7 @@ def test_complete_requests_are_counted_and_charged(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize('failure', ['generation_error', 'parse_failure', 'interrupt_before_replace',
                                      'interrupt_after_replace', 'state_lost_after_replace', 'repository_moved',
-                                     'full_degraded', 'delimiter_in_brief', 'delimiter_in_coverage_note'])
+                                     'full_degraded', 'delimiter_in_brief'])
 def test_a_good_document_survives_a_failed_update(monkeypatch, tmp_path, failure):
     repo, base, pristine = setup_pristine(monkeypatch, tmp_path)
     repo.write('src/m0.py', (repo.path / 'src/m0.py').read_text() + '# more\n')
@@ -2969,10 +2971,8 @@ def test_a_good_document_survives_a_failed_update(monkeypatch, tmp_path, failure
         repo.git('reset', '-q', '--hard', 'HEAD~1')
         return good
 
-    unsafe = {'delimiter_in_brief': {'fields': {'brief': 'Payments --- API'}},
-              'delimiter_in_coverage_note': {'coverage_note': 'checked src --- skipped tests'}}
-    if failure in unsafe:
-        good = answer({'base_document_sha256': old.sha256, 'sections': [], **unsafe[failure]})
+    if failure == 'delimiter_in_brief':
+        good = answer({'base_document_sha256': old.sha256, 'sections': [], 'fields': {'brief': 'Payments --- API'}})
     provider.replies = {'generation_error': [httpx.Response(500, json={"error": {"message": "boom"}})],
                         'parse_failure': [note(), claude([{"type": "text", "text": "Here is my update!"}])],
                         'full_degraded': [claude([{"type": "text", "text": "A repository. No markers here."}])],
@@ -3001,7 +3001,7 @@ def test_a_good_document_survives_a_failed_update(monkeypatch, tmp_path, failure
         else:
             outcome = update(pristine, repo, session, force=failure == 'full_degraded')
             assert outcome.status == 'failed', outcome   # repository_moved: refused after paid calls
-            if failure in unsafe:
+            if failure == 'delimiter_in_brief':
                 assert "header is unsafe" in outcome.reason
     monkeypatch.setattr(metadata, 'write_text_atomic', real_atomic)
     monkeypatch.setattr(im, 'write_state', real_write_state)

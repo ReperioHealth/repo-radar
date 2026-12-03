@@ -9,6 +9,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 ### Fixed
 - Saved GPT-5, GPT-5 mini, GPT-5 nano, o3, and o3-pro selections automatically move to supported OpenAI models.
 
+## [1.0.48] - 2026-12-03
+
+### Fixed
+- Daily summary updates keep valid edits when the model's coverage note contains invalid characters.
+
 ## [1.0.47] - 2026-12-02
 
 ### Fixed

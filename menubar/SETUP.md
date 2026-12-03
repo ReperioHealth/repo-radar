@@ -56,7 +56,7 @@ Click it -> **Settings**
 **API Configuration:**
 1. Paste your GitHub Token (from step 2)
 2. Paste your Anthropic API Key (from step 2)
-3. Select your preferred AI Model (Claude Sonnet 5 is the default)
+3. Select your preferred AI Model (Claude Sonnet 5.5 is the default)
 
 **Repository Configuration:**
 1. Click "Add Repository"
@@ -96,39 +96,16 @@ The snippet tells the assistant where `~/repos-pristine/` is, how to read the `I
 
 ## AI Model Options
 
-Set via Settings or the `AI_MODEL` environment variable. The Settings dropdown has 18 models grouped into 5 sections: a pinned "⭐ Recommended" section at the top, an "(other)" section per provider, and an "Advanced — Responses API" section.
+Set via Settings or the `AI_MODEL` environment variable. The Settings dropdown lists 30 models in six groups. It can also show a saved model that Repo Radar still supports.
 
-**⭐ Recommended:**
-- **Claude Sonnet 5** — default, 1M context window (Anthropic)
-- **Claude Opus 4.8** — highest quality, 1M context (Anthropic)
-- **Claude Haiku 4.5** — fast and cheap, 200K context (Anthropic)
-- **Gemini 3.5 Flash** — 1M context (Google)
-- **Gemini 3.1 Flash Lite** — 1M context, cheapest Gemini (Google)
-- **GPT-5.6 Terra** — 1M context (OpenAI)
-- **GPT-5.6 Luna** — 1M context (OpenAI)
+- **⭐ Recommended** — Claude Sonnet 5.5 (default, 1M context), Claude Opus 5.5, Claude Haiku 5.5, Gemini 3.8 Flash, Gemini 3.5 Flash-Lite, GPT-6.1 Sol, GPT-6.1 Terra, GPT-6 Luna
+- **Higher capability (higher cost)** — Claude Fable 5.1, GPT-6 Astra, Gemini 4 Argon
+- **Anthropic (older)** — Claude Sonnet 5, Claude Opus 5, Claude Fable 5, Claude Opus 4.8, Claude Opus 4.7, Claude Sonnet 4.6, Claude Haiku 4.5
+- **Google (older)** — Gemini 3.6 Flash, Gemini 3.1 Flash-Lite, Gemini 3.1 Pro (Preview), Gemini 2.5 Pro and Gemini 2.5 Flash (both for existing users only)
+- **OpenAI (older)** — GPT-6 Sol, GPT-5.6 Sol, GPT-5.6 Terra, GPT-5.6 Luna, GPT-5.5
+- **Advanced — Responses API (higher cost/latency)** — GPT-5.5 Pro, GPT-5.3 Codex (retires Apr 1, 2027)
 
-**Anthropic (other):**
-- Claude Fable 5 — 1M context
-- Claude Opus 4.7 — 1M context
-- Claude Sonnet 4.6 — 1M context
-- Requires: `ANTHROPIC_API_KEY`
-
-**Google (other):**
-- Gemini 3.1 Pro (Preview) — 1M context
-- Gemini 2.5 Pro — 1M context
-- Gemini 2.5 Flash — 1M context
-- Requires: `GEMINI_API_KEY`
-
-**OpenAI (other):**
-- GPT-5.6 Sol — 1M context
-- GPT-5.5 — 1M context
-- Requires: `OPENAI_API_KEY`
-
-**Advanced — Responses API (higher cost/latency):**
-- GPT-5.3 Codex — 400K context
-- GPT-5.5 Pro — 1M context
-- Requires: `OPENAI_API_KEY`
-- Note: these route through the newer Responses API. The app detects and routes them automatically, so you can pick them freely.
+Models require the matching provider key (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `OPENAI_API_KEY`). The app routes the advanced OpenAI models through the Responses API automatically.
 
 ## Troubleshooting
 
