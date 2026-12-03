@@ -1452,6 +1452,31 @@ def test_daily_update_keeps_long_quick_reference_values_and_skips_bad_edits(
     assert '8080 --- admin' not in coverage and len(coverage) <= 300
 
 
+@pytest.mark.parametrize('model_note', ['x' * 350, 42], ids=['long-text', 'non-text'])
+def test_daily_update_preserves_app_warnings_in_saved_coverage_note(monkeypatch, tmp_path, model_note):
+    repo, _base, pristine = setup_pristine(monkeypatch, tmp_path)
+    provider = Provider(monkeypatch)
+    old = im.load_document(pristine, 'app-abc1234')
+    repo.write('src/m0.py', 'changed = True\n')
+    repo.commit()
+    provider.replies = [answer({
+        'changes': [{'files': [], 'what': 'm0 changed', 'sections': ['unknown-id']}],
+        'questions': [], 'new_sections': [], 'no_summary_change_reason': None,
+    }), answer({'base_document_sha256': old.sha256, 'coverage_note': model_note})]
+    with PreflightSession() as session:
+        outcome = update(pristine, repo, session)
+    assert outcome.status == 'published', outcome
+
+    coverage = im.load_document(pristine, 'app-abc1234').info['coverage_note']
+    warnings = f'{mr.ATTRIBUTION_WARNING} {mr.SECTION_WARNING}'
+    assert coverage.startswith(warnings)
+    if isinstance(model_note, str):
+        remaining = 300 - len(warnings) - 1
+        assert coverage == f'{warnings} {model_note[:remaining]}'
+    else:
+        assert coverage == warnings
+
+
 @pytest.mark.parametrize('case', ['unused', 'collision', 'reference', 'extra key', 'surrogate key', 'surrogate content',
                                   'surrogate replace id', 'largest shape', 'list replace id', 'dict after'])
 def test_insert_label_is_ignored_without_becoming_a_section_reference(monkeypatch, tmp_path, case):

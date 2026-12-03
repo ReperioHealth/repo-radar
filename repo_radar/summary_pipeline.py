@@ -947,13 +947,11 @@ class Pipeline:
             if turn.status != 'complete':
                 raise im.StaleUpdate(f"the model's reply was {turn.status}")
             try:
-                analysis, fields, note = im.apply_patch(self.sections, self.fields, im.parse_answer(turn.text), self.doc.sha256)
+                analysis, fields, note = im.apply_patch(self.sections, self.fields, im.parse_answer(turn.text),
+                                                       self.doc.sha256, app_warnings=self._app_warnings(nodes))
             except im.PatchError as e:
                 self.budget.extra['rejected_reply'] = rejected_reply(f"edit t{number}", turn.text, e.operation)
                 raise im.StaleUpdate(f"the model's edits were rejected: {e}") from None
-            warnings = self._app_warnings(nodes)
-            if warnings:   # the app's own warnings, whatever the editor said
-                note = f"{warnings} {note}" if note else warnings
             return im.Candidate(analysis, fields, note, self.pages.omitted, None, self.prepared.exclusions)
         raise im.StaleUpdate(f"no accepted answer within {EDIT_TURNS} turns")
 
