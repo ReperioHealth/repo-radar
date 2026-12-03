@@ -589,8 +589,7 @@ def apply_patch(sections, fields, patch, base_sha):
             name = f"quick_reference.{key}"
             try:
                 line = _one_line(value, name, QUICK_REF_MAX_CHARS)
-                if key != 'dependencies':  # dependencies appears only in the Markdown table
-                    _header_value(name, line)
+                _header_value(name, line)
                 line.encode('utf-8')
             except (PatchError, UnsafeHeader, UnicodeEncodeError):
                 skipped.append(name)

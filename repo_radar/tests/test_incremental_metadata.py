@@ -1404,7 +1404,8 @@ def test_an_editor_answer_in_a_code_fence_lands_and_prose_alone_still_fails(monk
         im.parse_answer(two)
 
 
-def test_daily_update_keeps_long_quick_reference_values_and_skips_bad_edits(monkeypatch, tmp_path):
+@pytest.mark.parametrize('bad_dependencies', ['\ud800', 'Stripe\u2028Redis'], ids=['surrogate', 'unicode-line-break'])
+def test_daily_update_keeps_long_quick_reference_values_and_skips_bad_edits(monkeypatch, tmp_path, bad_dependencies):
     repo, _base, pristine = setup_pristine(monkeypatch, tmp_path)
     provider = Provider(monkeypatch)
     port = '8080 ' * 86 + '443'  # 433 characters, like the port line that stopped telehealth's update
@@ -1427,7 +1428,7 @@ def test_daily_update_keeps_long_quick_reference_values_and_skips_bad_edits(monk
         'base_document_sha256': old.sha256,
         'sections': [{'op': 'replace', 'id': overview.id, 'expected_sha256': overview.sha256,
                       'content': '## Overview\nA payments API with webhooks.\n'}],
-        'fields': {'quick_reference': {'port': '8080 --- admin', 'dependencies': '\ud800', 'apis': 'REST, webhooks'}},
+        'fields': {'quick_reference': {'port': '8080 --- admin', 'dependencies': bad_dependencies, 'apis': 'REST, webhooks'}},
         'coverage_note': model_note,
     })]
     with PreflightSession() as session:
