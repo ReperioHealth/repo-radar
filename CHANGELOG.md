@@ -4,6 +4,11 @@ All notable changes to Repo Radar are documented in this file.
 
 Format based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Fixed
+- Daily summary updates accept quick-reference lines up to 1,000 characters. If an edit to one of those fields is invalid, the update saves the other edits and names the skipped field in the coverage note.
+
 ## [1.0.46] - 2026-11-12
 
 ### Changed
