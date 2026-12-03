@@ -122,7 +122,6 @@ Set via Settings or the `AI_MODEL` environment variable. The Settings dropdown h
 **OpenAI (other):**
 - GPT-5.6 Sol — 1M context
 - GPT-5.5 — 1M context
-- o3 — 200K context
 - Requires: `OPENAI_API_KEY`
 
 **Advanced — Responses API (higher cost/latency):**
