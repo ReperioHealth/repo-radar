@@ -8,6 +8,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 - Repository summaries leave out files in `e2e/` and `e2e-tests/` folders.
+- Daily summary updates keep valid edits when the model's coverage note contains invalid characters.
 - Daily summary updates accept quick-reference lines up to 1,000 characters. If an edit to one of those fields is invalid, the update saves the other edits and names the skipped field in the coverage note.
 - Saved Claude Sonnet 4.5 selections automatically move to Claude Sonnet 5.5 after retirement.
 
