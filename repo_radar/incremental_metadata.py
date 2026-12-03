@@ -23,7 +23,8 @@ from pathlib import Path
 
 from repo_radar.config import DEFAULT_INCREMENTAL_FAILURE_STOP, DEFAULT_INCREMENTAL_FULL_REBUILD_DAYS
 from repo_radar.metadata import (STATE_DIR_NAME, PARSE_STATUS_OK, REBUILD_WAITING, SUMMARY_CHANGE_SCHEMA,
-                                 parse_frontmatter, read_attempt_state, summary_change_path, _parse_status_of)
+                                 UnsafeHeader, _header_value, parse_frontmatter, read_attempt_state,
+                                 summary_change_path, _parse_status_of)
 from repo_radar import metadata_snapshot as snap
 
 # Bump when what a document means changes (prompt contract, edit protocol, collector rules), so
@@ -587,9 +588,14 @@ def apply_patch(sections, fields, patch, base_sha):
         for key, value in quick.items():
             name = f"quick_reference.{key}"
             try:
-                new_fields['quick_reference'][key] = _one_line(value, name, QUICK_REF_MAX_CHARS)
-            except PatchError:
+                line = _one_line(value, name, QUICK_REF_MAX_CHARS)
+                if key != 'dependencies':  # dependencies appears only in the Markdown table
+                    _header_value(name, line)
+                line.encode('utf-8')
+            except (PatchError, UnsafeHeader, UnicodeEncodeError):
                 skipped.append(name)
+            else:
+                new_fields['quick_reference'][key] = line
     if 'related_repos' in changes:
         related = changes['related_repos']
         if not isinstance(related, list) or len(related) > 30:
@@ -600,8 +606,8 @@ def apply_patch(sections, fields, patch, base_sha):
         raise PatchError("coverage_note must be a string")
     if skipped:
         # All known field names fit before the model note, which may be shortened below.
-        warning = (f"Skipped {', '.join(skipped)}: expected a single non-empty line "
-                   f"of at most {QUICK_REF_MAX_CHARS:,} characters.")
+        warning = (f"Skipped {', '.join(skipped)}: expected a single non-empty line of at most "
+                   f"{QUICK_REF_MAX_CHARS:,} characters that can be saved in the document.")
         note = f"{warning} {note}" if note else warning
     return analysis, new_fields, (' '.join(note.split())[:300] if note else None)
 
@@ -1230,7 +1236,7 @@ def update_repository(pristine_dir, repo_path, cache_name, repo_config, model, s
                                  candidate.coverage_note, candidate.omitted, candidate.outside_selection,
                                  candidate.exclusions, candidate.test_files)
         generation_id = uuid.uuid4().hex
-        from repo_radar.metadata import UnsafeHeader, degradation_reasons
+        from repo_radar.metadata import degradation_reasons
         try:
             # Renders and reads the header back: identity, revisions, provenance and parse status.
             text = render_metadata_document(

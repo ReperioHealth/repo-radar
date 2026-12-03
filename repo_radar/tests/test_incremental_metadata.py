@@ -1427,7 +1427,7 @@ def test_daily_update_keeps_long_quick_reference_values_and_skips_bad_edits(monk
         'base_document_sha256': old.sha256,
         'sections': [{'op': 'replace', 'id': overview.id, 'expected_sha256': overview.sha256,
                       'content': '## Overview\nA payments API with webhooks.\n'}],
-        'fields': {'quick_reference': {'port': 'bad port\nsecond line', 'apis': 'REST, webhooks'}},
+        'fields': {'quick_reference': {'port': '8080 --- admin', 'dependencies': '\ud800', 'apis': 'REST, webhooks'}},
         'coverage_note': model_note,
     })]
     with PreflightSession() as session:
@@ -1435,10 +1435,12 @@ def test_daily_update_keeps_long_quick_reference_values_and_skips_bad_edits(monk
     assert outcome.status == 'published', outcome
     new = im.load_document(pristine, 'app-abc1234')
     assert new.info['port'] == port and new.info['apis'] == 'REST, webhooks'
+    assert im.current_fields(new)['quick_reference']['dependencies'] == 'Stripe'
     assert 'A payments API with webhooks.' in new.text
     coverage = new.info['coverage_note']
-    assert 'quick_reference.port' in coverage and 'single non-empty line' in coverage
-    assert 'Checked the changed source.' in coverage and 'bad port' not in coverage and len(coverage) <= 300
+    assert 'quick_reference.port' in coverage and 'quick_reference.dependencies' in coverage
+    assert 'single non-empty line' in coverage and 'Checked the changed source.' in coverage
+    assert '8080 --- admin' not in coverage and len(coverage) <= 300
 
 
 @pytest.mark.parametrize('case', ['unused', 'collision', 'reference', 'extra key', 'surrogate key', 'surrogate content',
