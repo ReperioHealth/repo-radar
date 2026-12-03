@@ -35,11 +35,13 @@ def test_test_code_is_left_out_by_name_or_lowercase_test_folder():
                 'ai-service/conftest.py', 'supabase/tests/rls.sql', 'scripts/__tests__/deploy.ts',
                 'dispatch-service/test/helpers.ts', 'transcription-service/testdata/sample.go', 'lib/user_spec.rb',
                 'lib/user_test.rb', 'web-app/src/__mocks__/api.ts', 'web-app/src/__snapshots__/Card.tsx',
-                'web-app/src/__fixtures__/visit.ts']
+                'web-app/src/__fixtures__/visit.ts', 'web-app/qa/e2e-tests/checkout.ts',
+                'mobile-app/qa/e2e/sign-in.ts']
     kept = ['mobile-app/src/screens/Tests/LabResults.tsx',   # a product screen, not test code
             'mobile-app/src/screens/Tests/index.ts', 'web-app/src/LabTests.tsx', 'web-app/src/testing.ts',
             'mobile-api/internal/latest.go', 'ai-service/app/contest.py', 'docs/TESTING.md',
-            'provider-app/ios/LabTests.swift', 'mobile-app/src/mocks/LabTestCard.tsx']
+            'provider-app/ios/LabTests.swift', 'mobile-app/src/mocks/LabTestCard.tsx',
+            'mobile-app/src/e2e-encryption/keys.ts']
     assert [p for p in left_out if should_include_file(p)] == []
     assert [p for p in kept if not should_include_file(p)] == []
     assert all(should_include_file(p, include_tests=True) for p in left_out)
