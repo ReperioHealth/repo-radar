@@ -8,6 +8,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 - Daily summary updates accept quick-reference lines up to 1,000 characters. If an edit to one of those fields is invalid, the update saves the other edits and names the skipped field in the coverage note.
+- Saved Claude Sonnet 4.5 selections automatically move to Claude Sonnet 5.5 after retirement.
 
 ## [1.0.46] - 2026-11-12
 
