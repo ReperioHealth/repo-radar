@@ -23,8 +23,6 @@ MODEL_CAPS = {
     "claude-sonnet-4-6": ModelCaps(1000000, 1000000, 128000, "anthropic_api", _ANT, "2026-10-27"),
     "claude-opus-4-5": ModelCaps(200000, 200000, 64000, "anthropic_api", _ANT, "2026-10-27"),
     "claude-opus-4-5-20251101": ModelCaps(200000, 200000, 64000, "anthropic_api", _ANT, "2026-10-27"),
-    "claude-sonnet-4-5": ModelCaps(200000, 200000, 64000, "anthropic_api", _ANT, "2026-10-27"),
-    "claude-sonnet-4-5-20250929": ModelCaps(200000, 200000, 64000, "anthropic_api", _ANT, "2026-10-27"),
     "claude-haiku-4-5": ModelCaps(200000, 200000, 64000, "anthropic_api", _ANT, "2026-10-27"),
     "claude-haiku-4-5-20251001": ModelCaps(200000, 200000, 64000, "anthropic_api", _ANT, "2026-10-27"),
     "gemini/gemini-3.8-flash": ModelCaps(1048576, 1048576, 65536, "local", _GEM, "2026-10-27"),

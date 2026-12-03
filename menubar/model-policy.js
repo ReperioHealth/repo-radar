@@ -81,8 +81,6 @@ const MODEL_CAPS = {
   'claude-opus-4-8': { max_input: 1000000, max_output: 128000 },
   'claude-opus-5': { max_input: 1000000, max_output: 128000 },
   'claude-opus-5-5': { max_input: 1000000, max_output: 128000 },
-  'claude-sonnet-4-5': { max_input: 200000, max_output: 64000 },
-  'claude-sonnet-4-5-20250929': { max_input: 200000, max_output: 64000 },
   'claude-sonnet-4-6': { max_input: 1000000, max_output: 128000 },
   'claude-sonnet-5': { max_input: 1000000, max_output: 128000 },
   'claude-sonnet-5-5': { max_input: 1000000, max_output: 128000 },
@@ -177,8 +175,6 @@ const MODEL_SUGGESTIONS = {
   'gpt-5.6-terra': 'gpt-6.1-terra',
   'gpt-5.6-luna': 'gpt-6-luna',
   // Models with an announced shutdown, offered their tier's newest model ahead of it.
-  'claude-sonnet-4-5': 'claude-sonnet-5-5',
-  'claude-sonnet-4-5-20250929': 'claude-sonnet-5-5',
   'gpt-5': 'gpt-6.1-sol',
   'gpt-5.1': 'gpt-6.1-sol',
   'gpt-4.1': 'gpt-6.1-sol',
