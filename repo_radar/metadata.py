@@ -376,9 +376,14 @@ class UnsafeHeader(ValueError):
     """A rendered document's frontmatter would not read back as written."""
 
 
+def _safe_header_text(text):
+    """Replace characters and delimiters that cannot appear in a header value."""
+    return ''.join(ch if ch.isprintable() else ' ' for ch in text).replace('---', ' ')
+
+
 def _header_value(key, value):
     text = str(value)
-    if '---' in text or any(not ch.isprintable() for ch in text):
+    if text != _safe_header_text(text):
         raise UnsafeHeader(f"{key} contains a frontmatter delimiter, a line break or a control character")
     return text
 

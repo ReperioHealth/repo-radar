@@ -24,7 +24,7 @@ from pathlib import Path
 from repo_radar.config import DEFAULT_INCREMENTAL_FAILURE_STOP, DEFAULT_INCREMENTAL_FULL_REBUILD_DAYS
 from repo_radar.metadata import (STATE_DIR_NAME, PARSE_STATUS_OK, REBUILD_WAITING, SUMMARY_CHANGE_SCHEMA,
                                  UnsafeHeader, _header_value, parse_frontmatter, read_attempt_state,
-                                 summary_change_path, _parse_status_of)
+                                 summary_change_path, _parse_status_of, _safe_header_text)
 from repo_radar import metadata_snapshot as snap
 
 # Bump when what a document means changes (prompt contract, edit protocol, collector rules), so
@@ -591,8 +591,7 @@ def apply_patch(sections, fields, patch, base_sha):
                 line = _one_line(value, name, QUICK_REF_MAX_CHARS)
                 # Dependencies appear only in the table, where the frontmatter delimiter is safe.
                 _header_value(name, line.replace('---', ' ') if key == 'dependencies' else line)
-                line.encode('utf-8')
-            except (PatchError, UnsafeHeader, UnicodeEncodeError):
+            except (PatchError, UnsafeHeader):
                 skipped.append(name)
             else:
                 new_fields['quick_reference'][key] = line
@@ -602,14 +601,13 @@ def apply_patch(sections, fields, patch, base_sha):
             raise PatchError("related_repos must be a list of at most 30 names")
         new_fields['related_repos'] = [_one_line(r, 'related_repos entry', 100) for r in related]
     note = patch.get('coverage_note')
-    if note is not None and not isinstance(note, str):
-        raise PatchError("coverage_note must be a string")
+    note = ' '.join(_safe_header_text(note).split()) if isinstance(note, str) else ''
     if skipped:
         # All known field names fit before the model note, which may be shortened below.
         warning = (f"Skipped {', '.join(skipped)}: expected a single non-empty line of at most "
                    f"{QUICK_REF_MAX_CHARS:,} characters that can be saved in the document.")
         note = f"{warning} {note}" if note else warning
-    return analysis, new_fields, (' '.join(note.split())[:300] if note else None)
+    return analysis, new_fields, note[:300].rstrip() or None
 
 
 def parse_answer(text):
