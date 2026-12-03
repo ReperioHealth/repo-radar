@@ -92,7 +92,7 @@ can't show that a file holds no secret, and a PEM file can carry a private key. 
    or `_pb2.py`. A source folder named `coverage` deeper in the tree, such as `src/coverage/`, is analyzed.
    Test files are those named like `*.test.*`, `*.spec.*`, `*_test.go`, `test_*.py`, `*_test.py`,
    `conftest.py`, `*_spec.rb` or `*_test.rb`, or inside a folder named exactly `test`, `tests`, `__tests__`,
-   `testdata`, `__mocks__`, `__snapshots__` or `__fixtures__`. Folder names are matched in lowercase only, so
+   `testdata`, `__mocks__`, `__snapshots__`, `__fixtures__`, `e2e` or `e2e-tests`. Folder names are matched in lowercase only, so
    a product folder such as `mobile-app/src/screens/Tests/` is analyzed as usual, and there is no
    `*Tests.swift`-style name rule, since "Tests" is a product word (a `LabTests.swift` screen). Test files
    aren't collected and aren't sent in diffs; the editor's `read_file` and `search` tools can still open one.

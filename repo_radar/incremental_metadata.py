@@ -401,6 +401,7 @@ def _code_lines(lines):
     return flags, fence is not None
 QUICK_REF_FIELDS = ('type', 'language', 'framework', 'database', 'apis', 'port', 'dependencies')
 QUICK_REF_MAX_CHARS = 1000
+COVERAGE_NOTE_MAX_CHARS = 300
 
 
 class PatchError(Exception):
@@ -533,12 +534,13 @@ def _apply_op(op, by_id, replaced, deleted, targets, inserts):
         inserts.setdefault(anchor, []).append(content)
 
 
-def apply_patch(sections, fields, patch, base_sha):
+def apply_patch(sections, fields, patch, base_sha, *, app_warnings=''):
     """Apply the model's section edits. Returns (analysis, fields, coverage_note).
 
     Every edit names a section by id and the hash it was given; a section is the target of at most
     one replace or delete; inserts go after a named section or at the start. Untouched sections keep
     their exact bytes. The app, not the model, owns identity, commits, timestamps and provenance.
+    App warnings stay whole and take precedence over the model's coverage note.
     """
     if not isinstance(patch, dict):
         raise PatchError("the answer is not a JSON object")
@@ -602,12 +604,16 @@ def apply_patch(sections, fields, patch, base_sha):
         new_fields['related_repos'] = [_one_line(r, 'related_repos entry', 100) for r in related]
     note = patch.get('coverage_note')
     note = ' '.join(_safe_header_text(note).split()) if isinstance(note, str) else ''
+    warnings = [app_warnings] if app_warnings else []
     if skipped:
-        # All known field names fit before the model note, which may be shortened below.
-        warning = (f"Skipped {', '.join(skipped)}: expected a single non-empty line of at most "
-                   f"{QUICK_REF_MAX_CHARS:,} characters that can be saved in the document.")
-        note = f"{warning} {note}" if note else warning
-    return analysis, new_fields, note[:300].rstrip() or None
+        warnings.append(f"Skipped {', '.join(skipped)}: expected a single non-empty line of at most "
+                        f"{QUICK_REF_MAX_CHARS:,} characters that can be saved in the document.")
+    warning_text = ' '.join(warnings)
+    remaining = COVERAGE_NOTE_MAX_CHARS
+    if warning_text:
+        remaining = max(0, remaining - len(warning_text) - 1)
+    coverage_note = ' '.join(filter(None, (warning_text, note[:remaining].rstrip())))
+    return analysis, new_fields, coverage_note or None
 
 
 def parse_answer(text):
