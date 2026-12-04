@@ -271,9 +271,10 @@ class Executor:
         wrong. Returns (turns, failure): a turn per item, None where it wasn't sent or its send failed, and the
         first thing that must stop further work. A wave refused before sending is just that failure."""
         turns, failure = self._wave(items)
-        if self.full_build and failure is not None and not isinstance(failure, LedgerWriteError):
+        if self.full_build and failure is not None:
             from repo_radar import llm
-            if llm.retryable_transport_failure(failure):
+            from repo_radar.spending import SpendingStopped
+            if not isinstance(failure, (LedgerWriteError, SpendingStopped)) and llm.retryable_transport_failure(failure):
                 return self._wave(items, retry=True)
         return turns, failure
 
@@ -307,7 +308,8 @@ class Executor:
             try:
                 if self.full_build:
                     turn = llm.call_model_turn(item.request, timeout, wall_clock=True,
-                                               run_async=getattr(self.session, 'run_async', None))
+                                               run_async=getattr(self.session, 'run_async', None),
+                                               check_dispatch=self.budget.check_dispatch)
                 else:
                     turn = llm.call_model_turn(item.request, timeout)
             except Exception as error:
@@ -1243,7 +1245,7 @@ class FullBuild:
     def map_node(self, chunk, _item, turn):
         text = self._text(turn)
         if self.save_analyses is not None:
-            self.analyses.append(text)
+            self.analyses.append(_scrub(text))
             self.save_analyses(self.analyses)
         return self._chunk_node(chunk, text)
 

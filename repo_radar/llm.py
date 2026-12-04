@@ -370,9 +370,10 @@ class Conversation:
         return req
 
 
-async def _send_with_deadline(send, timeout, **params):
+async def _send_with_deadline(send, timeout, check_dispatch, **params):
     import litellm
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from repo_radar.spending import SpendingStopped
 
     class SingleSendClient(AsyncHTTPHandler):
         async def single_connection_post_request(self, *args, **kwargs):
@@ -380,7 +381,18 @@ async def _send_with_deadline(send, timeout, **params):
             # Let the budget owner settle the original send and decide on a retry.
             raise
 
-    client = SingleSendClient(timeout=timeout)
+    stopped = None
+
+    async def before_request(_request):
+        nonlocal stopped
+        try:
+            check_dispatch()
+        except SpendingStopped as error:
+            stopped = error
+            raise
+
+    hooks = {'request': [before_request]} if check_dispatch is not None else None
+    client = SingleSendClient(timeout=timeout, event_hooks=hooks)
     try:
         sender_client = client
         if send is litellm.acompletion and params['custom_llm_provider'] == 'openai':
@@ -397,8 +409,11 @@ async def _send_with_deadline(send, timeout, **params):
         task = asyncio.create_task(send(client=sender_client, timeout=timeout, **params))
         try:
             return await asyncio.wait_for(task, timeout)
-        except asyncio.TimeoutError:
-            if task.cancelled():
+        except Exception as error:
+            if stopped is not None:
+                # LiteLLM and the OpenAI SDK can wrap an exception from an HTTPX hook.
+                raise SpendingStopped(str(stopped)) from None
+            if isinstance(error, asyncio.TimeoutError) and task.cancelled():
                 raise TimeoutError(f"request exceeded its {timeout:g}-second deadline") from None
             raise
     finally:
@@ -410,7 +425,7 @@ def retryable_transport_failure(error):
     from litellm import APIConnectionError, Timeout
 
     while error is not None:
-        if isinstance(error, (TimeoutError, ConnectionError, Timeout, NetworkError, RemoteProtocolError,
+        if isinstance(error, (TimeoutError, asyncio.TimeoutError, ConnectionError, Timeout, NetworkError, RemoteProtocolError,
                               TimeoutException)):
             return True
         cause = error.__cause__ or error.__context__
@@ -420,7 +435,7 @@ def retryable_transport_failure(error):
     return False
 
 
-def call_model_turn(request, timeout, *, wall_clock=False, run_async=None):
+def call_model_turn(request, timeout, *, wall_clock=False, run_async=None, check_dispatch=None):
     """Send one canonical request (Conversation.request()) and classify the reply.
 
     Returns TurnResult(status, text, tool_calls, usage, cost, reply_items). status is 'tool_calls'
@@ -437,7 +452,7 @@ def call_model_turn(request, timeout, *, wall_clock=False, run_async=None):
     run_async = run_async or asyncio.run
     if request["endpoint"] == "responses":
         if wall_clock:
-            response = run_async(_send_with_deadline(litellm.aresponses, timeout, custom_llm_provider=provider,
+            response = run_async(_send_with_deadline(litellm.aresponses, timeout, check_dispatch, custom_llm_provider=provider,
                                                      num_retries=0, max_retries=0, **params))
         else:
             response = litellm.responses(custom_llm_provider=provider, timeout=timeout, max_retries=0, **params)
@@ -464,7 +479,7 @@ def call_model_turn(request, timeout, *, wall_clock=False, run_async=None):
         if provider == 'anthropic':
             _map_context_window_stop_as_truncation()
         if wall_clock:
-            response = run_async(_send_with_deadline(litellm.acompletion, timeout, custom_llm_provider=provider,
+            response = run_async(_send_with_deadline(litellm.acompletion, timeout, check_dispatch, custom_llm_provider=provider,
                                                      num_retries=0, max_retries=0, **params))
         else:
             response = litellm.completion(custom_llm_provider=provider, timeout=timeout, num_retries=0,

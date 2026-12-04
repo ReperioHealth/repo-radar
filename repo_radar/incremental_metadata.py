@@ -181,8 +181,12 @@ def write_state(pristine_dir, cache_name, state):
     _write_private(state_path(pristine_dir, cache_name), json.dumps(state, indent=2, sort_keys=True))
 
 
-def _read_full_checkpoint(path, model):
-    if path is None:
+def _analysis_hash(text):
+    return hashlib.sha256(text.encode('utf-8', errors='surrogatepass')).hexdigest()
+
+
+def _read_full_checkpoint(path, model, target):
+    if path is None or target is None:
         return None
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
@@ -191,13 +195,21 @@ def _read_full_checkpoint(path, model):
     if not isinstance(data, dict):
         return None
     fingerprint, analyses = data.get('fingerprint'), data.get('analyses')
-    if (isinstance(fingerprint, dict) and fingerprint.get('model') == model
-            and isinstance(fingerprint.get('target'), str) and snap.SHA.fullmatch(fingerprint['target'])
-            and isinstance(fingerprint.get('plan'), str) and re.fullmatch(r'[0-9a-f]{64}', fingerprint['plan'])
-            and isinstance(analyses, list) and analyses
-            and all(isinstance(text, str) and text.strip() for text in analyses)):
-        return data
-    return None
+    if not (isinstance(fingerprint, dict) and fingerprint.get('model') == model
+            and fingerprint.get('target') == target and isinstance(analyses, list) and analyses):
+        return None
+    texts = []
+    for analysis in analyses:
+        text = analysis.get('text') if isinstance(analysis, dict) else None
+        if not isinstance(text, str) or not text.strip() or _analysis_hash(text) != analysis.get('sha256'):
+            return None
+        texts.append(text)
+    return fingerprint, texts
+
+
+def _write_full_checkpoint(path, fingerprint, texts):
+    analyses = [{'text': text, 'sha256': _analysis_hash(text)} for text in texts]
+    _write_private(path, json.dumps({'fingerprint': fingerprint, 'analyses': analyses}))
 
 
 # ---- what to do --------------------------------------------------------------------------------------
@@ -771,7 +783,8 @@ def pinned_files(snapshot, exclusions):
 
 
 def run_full(repo_path, full_name, target, model, session, budget, baseline=None, *, inherited,
-             estimate_allowance=False, cost_ratio=None, checkpoint=None, baseline_sha=None, pin_target=None):
+             estimate_allowance=False, cost_ratio=None, checkpoint=None, baseline_sha=None,
+             resume_target=None, pin_target=None):
     """A complete document built from the pinned commit by the shared summary pipeline's full adapter
     (summary_pipeline.FullBuild), with the existing full-generation prompts and output format. Never written
     directly: the caller publishes it. `inherited` is the previous document's credential exclusions
@@ -786,13 +799,15 @@ def run_full(repo_path, full_name, target, model, session, budget, baseline=None
     The build's first stage is prepared (counted and fitted, nothing sent) before the attempt is admitted
     against the weekly cap, and that same plan is what's sent. An opted-in repository's rebuild is admitted for
     the whole full cap; with `estimate_allowance` (a full-only repository) it is admitted for the plan's own
-    estimate (FullBuild.allowance), which is also its hard limit. A plan whose estimate (FullBuild.estimate, at
+    estimate (FullBuild.allowance), with room for a single-request retry when both caps permit. A plan whose estimate (FullBuild.estimate, at
     the price that applies on this run's date, using `cost_ratio` from an earlier rebuild when there is one) is
     over that limit raises RebuildRefused before admission. Admission promises only that the estimate fit; the
     existing hard stop still caps the attempt. budget.extra['cost_ratio'] is what this attempt cost per unit of
     counted input, however it ended."""
     from repo_radar import summary_pipeline
     from repo_radar.metadata import parse_llm_response, degradation_reasons
+    from repo_radar.metadata_budget import FULL_CAP_USD
+    from repo_radar.spending import WeeklyCapRefused, to_micro, to_usd
 
     def prepare(commit):
         target_snap = snap.GitSnapshot(repo_path, commit)
@@ -807,48 +822,70 @@ def run_full(repo_path, full_name, target, model, session, budget, baseline=None
         build = summary_pipeline.FullBuild(full_name, files, model, session, budget)
         return build, build.prepare(), exclusions, omitted, outside, tests
 
+    def admit(build, plan):
+        allowance = build.allowance(plan) if estimate_allowance else FULL_CAP_USD
+        estimate = build.estimate(plan, cost_ratio)
+        rough, requests = build.rough_counts(plan)
+        for key in ('rough_counts', 'counted_requests'):
+            budget.extra.pop(key, None)
+        if rough:
+            budget.extra.update(rough_counts=rough, counted_requests=requests)
+        if estimate is not None:
+            budget.extra['estimate_usd'] = round(estimate, 6)
+            if estimate > allowance + 1e-9:
+                rate = budget.rates.input * 1e6
+                measured = '; the estimate uses what the last rebuild cost' if cost_ratio else ''
+                marked = ' (rough counts)' if rough else ''
+                raise RebuildRefused(f"this rebuild is estimated at {_usd(estimate)}{marked}, over its {_usd(allowance)} "
+                                     f"limit (at {_usd(rate)} per million input tokens); nothing was spent{measured}")
+
+        requested = allowance
+        if estimate_allowance and plan.single and budget.rates is not None:
+            # A timeout keeps its whole bound. The hold rounds each send separately.
+            bound = budget.upper_bound(plan.single.reserve_tokens, plan.single.output)
+            retry_allowance = to_usd(2 * to_micro(bound))
+            if retry_allowance <= FULL_CAP_USD:
+                requested = max(allowance, retry_allowance)
+        try:
+            budget.acquire(requested)
+        except WeeklyCapRefused as refusal:
+            if requested == allowance or allowance > refusal.remaining_usd:
+                raise
+            budget.acquire(allowance)
+            requested = allowance
+        budget.extra['admitted_usd'] = requested
+
     budget.extra['pipeline_version'] = PIPELINE_VERSION
-    from repo_radar.metadata_budget import FULL_CAP_USD
-    saved = _read_full_checkpoint(checkpoint, model)
-    candidates = [target]
-    if saved and pin_target is not None:
-        original = saved['fingerprint']['target']
-        if (original != target and snap.is_ancestor(repo_path, original, target)
-                and (not baseline or snap.is_ancestor(repo_path, baseline, original))):
-            candidates.insert(0, original)
-    for commit in candidates:
+    saved = _read_full_checkpoint(checkpoint, model, resume_target)
+    candidates = [(target, None)]
+    if (saved and pin_target is not None and snap.is_ancestor(repo_path, resume_target, target)
+            and (not baseline or snap.is_ancestor(repo_path, baseline, resume_target))):
+        candidates.insert(0, (resume_target, saved))
+    elif checkpoint is not None:
+        checkpoint.unlink(missing_ok=True)
+    for commit, previous in candidates:
+        if previous is None and pin_target is not None:
+            pin_target(commit)
         try:
             build, plan, exclusions, omitted, outside, tests = prepare(commit)
-        except (snap.GitError, StaleUpdate):
-            if commit == target:
+            fingerprint = None
+            if checkpoint is not None and plan.chunks:
+                fingerprint = {'target': commit, 'model': model, 'plan': build.fingerprint(plan, baseline_sha)}
+            if previous is not None:
+                saved_fingerprint, texts = previous
+                if fingerprint != saved_fingerprint or len(texts) > len(plan.chunks):
+                    raise StaleUpdate("the saved chunks no longer match this rebuild")
+                build.analyses = texts
+            admit(build, plan)
+        except (snap.GitError, StaleUpdate, WeeklyCapRefused):
+            if previous is None:
                 raise
-            continue
-        fingerprint = None
-        if checkpoint is not None and plan.chunks:
-            fingerprint = {'target': commit, 'model': model, 'plan': build.fingerprint(plan, baseline_sha)}
-            if saved and saved['fingerprint'] == fingerprint and len(saved['analyses']) <= len(plan.chunks):
-                build.analyses = saved['analyses']
-        if commit == target or build.analyses:
+            checkpoint.unlink(missing_ok=True)
+        else:
             break
     if fingerprint is not None:
-        build.save_analyses = lambda analyses: _write_private(
-            checkpoint, json.dumps({'fingerprint': fingerprint, 'analyses': analyses}))
-    allowance = build.allowance(plan) if estimate_allowance else FULL_CAP_USD
-    estimate = build.estimate(plan, cost_ratio)
-    rough, requests = build.rough_counts(plan)
-    if rough:
-        budget.extra.update(rough_counts=rough, counted_requests=requests)
-    if estimate is not None:
-        budget.extra['estimate_usd'] = round(estimate, 6)
-        if estimate > allowance + 1e-9:   # likely to stop part way, after spending: refuse before anything is admitted
-            rate = budget.rates.input * 1e6
-            measured = '; the estimate uses what the last rebuild cost' if cost_ratio else ''
-            marked = ' (rough counts)' if rough else ''   # at the front, so it is never cut; the log says how many
-            raise RebuildRefused(f"this rebuild is estimated at {_usd(estimate)}{marked}, over its {_usd(allowance)} "
-                                 f"limit (at {_usd(rate)} per million input tokens); nothing was spent{measured}")
-    budget.acquire(allowance)   # ready to send: admitted against the weekly cap before the first call
-    budget.extra['admitted_usd'] = allowance   # only once it was admitted
-    if commit != target:
+        build.save_analyses = lambda texts: _write_full_checkpoint(checkpoint, fingerprint, texts)
+    if previous is not None:
         pin_target(commit)
     resumed = bool(build.analyses)
     try:
@@ -1175,6 +1212,10 @@ def update_repository(pristine_dir, repo_path, cache_name, repo_config, model, s
             return finish('failed', 'the repository has no commit')
         decision = decide(repo_path, full_name, doc, state, model, target, now, force=force,
                           full_rebuild_days=full_rebuild_days, deadline=deadline, allow_incremental=allow_incremental)
+        resume_target = state.get('target_commit') if decision.reason == UNFINISHED_REASON else None
+        if not isinstance(resume_target, str) or not snap.SHA.fullmatch(resume_target):
+            resume_target = None
+            checkpoint.unlink(missing_ok=True)
         if decision.adopt:
             state = {**state, 'adoption': decision.adopt}
         if decision.strategy == 'none':
@@ -1187,7 +1228,8 @@ def update_repository(pristine_dir, repo_path, cache_name, repo_config, model, s
         if held:
             # Nothing is attempted. The last failure's reason, usage and any full-rebuild debt stay on record.
             state_error = _try_write_state(pristine_dir, cache_name,
-                                           {**state, 'status': 'skipped', 'reason': held, 'target_commit': target,
+                                           {**state, 'status': 'skipped', 'reason': held,
+                                            'target_commit': resume_target or target,
                                             'finished_at': datetime.now().isoformat()})
             return Outcome('skipped', decision.strategy, held, decision.base, target, {}, time.monotonic() - started,
                            state_error)
@@ -1195,7 +1237,7 @@ def update_repository(pristine_dir, repo_path, cache_name, repo_config, model, s
         attempt = {**state, 'schema': 'repo-radar-metadata-attempt/1', 'full_name': full_name,
                    'attempt_id': uuid.uuid4().hex, 'status': 'pending', 'strategy': decision.strategy,
                    'phase': 'update', 'decision_reason': decision.reason, 'base_commit': decision.base,
-                   'target_commit': target, 'baseline_doc_sha256': doc.sha256 if doc else None,
+                   'target_commit': resume_target or target, 'baseline_doc_sha256': doc.sha256 if doc else None,
                    'policy': SEMANTIC_POLICY, 'model': model, 'started_at': now.isoformat(), 'reason': None,
                    'generation_id': None, 'consecutive_failures': consecutive_failures(state, doc),
                    # A missing document keeps the streak's identity as it keeps the count, so a retry while
@@ -1230,11 +1272,12 @@ def update_repository(pristine_dir, repo_path, cache_name, repo_config, model, s
                 nonlocal target, decision
                 target = commit
                 decision = decision._replace(target=commit)
-                attempt['target_commit'] = commit
-                write_state(pristine_dir, cache_name, attempt)
+                if attempt['target_commit'] != commit:
+                    attempt['target_commit'] = commit
+                    write_state(pristine_dir, cache_name, attempt)
 
             resume = {} if run_full_fn else {'checkpoint': checkpoint, 'baseline_sha': attempt['baseline_doc_sha256'],
-                                             'pin_target': pin_target}
+                                             'resume_target': resume_target, 'pin_target': pin_target}
             try:
                 candidate = (run_full_fn or run_full)(repo_path, full_name, target, model, session, budget,
                                                       baseline=document_commit(repo_path, doc), inherited=inherited,

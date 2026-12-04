@@ -121,7 +121,7 @@ def stub_http(monkeypatch):
 
     def handle(self, request):
         body = json.loads(request.content or b'{}')
-        sent.append((request.url.host, request.url.path, body))
+        sent.append((request.url.host, request.url.path, body, isinstance(self, httpx.AsyncHTTPTransport)))
         if request.url.path.endswith('/responses'):
             return httpx.Response(200, json={
                 "id": "r", "object": "response", "created_at": 0, "status": "completed", "model": "m",
@@ -168,15 +168,15 @@ def test_responses_send_works_without_the_mcp_package(stub_http, wall_clock):
     # "No module named mcp". Our locks don't include `mcp` (a proxy extra); this send must still work.
     assert importlib.util.find_spec('mcp') is None, 'run in a venv built from resources/pydeps'
     assert send('gpt-5.5-pro', 8192, wall_clock=wall_clock).text == 'HELLO'
-    [(host, path, body)] = [s for s in stub_http if s[1].endswith('/responses')]
+    [(host, path, body, used_async)] = [s for s in stub_http if s[1].endswith('/responses')]
     assert host == 'api.openai.com'
-    assert body['max_output_tokens'] == 8192
+    assert body['max_output_tokens'] == 8192 and used_async is wall_clock
 
 
 def test_argon_send_requests_the_output_it_reserved(stub_http):
     model = 'gemini/gemini-4-argon'
     assert send(model, llm.CHUNK_OUTPUT).text == 'HELLO', 'thought parts must not leak into the answer'
-    [(_host, _path, body)] = stub_http
+    [(_host, _path, body, _used_async)] = stub_http
     sent = body['generationConfig']['max_output_tokens']
     assert sent == llm.output_budget(model, llm.CHUNK_OUTPUT) == 32768
 
@@ -187,7 +187,7 @@ def test_new_claude_models_budget_conservatively_and_send_plain_text(stub_http, 
     # synthesis both request and reserve 16,384 output tokens.
     assert llm.count_tokens_for_budget('x' * 4000, model).strategy == 'claude-4.7+-conservative'
     assert send(model, llm.CHUNK_OUTPUT).text == 'HELLO', 'thinking blocks must not leak into the answer'
-    [(host, _path, body)] = stub_http
+    [(host, _path, body, _used_async)] = stub_http
     assert host == 'api.anthropic.com' and body['model'] == model
     assert body['max_tokens'] == 16384
     assert body['output_config'] == {'effort': 'medium'}
@@ -204,7 +204,8 @@ sent = []
 def handle(self, request):
     if request.url.host == "raw.githubusercontent.com":   # litellm's remote model map: offline
         raise httpx.ConnectError("offline", request=request)
-    sent.append([request.url.host, request.url.path, json.loads(request.content or b"{}").get("model")])
+    sent.append([request.url.host, request.url.path, json.loads(request.content or b"{}").get("model"),
+                 isinstance(self, httpx.AsyncHTTPTransport)])
     return httpx.Response(200, json={"id": "c", "object": "chat.completion", "created": 0, "model": "m",
         "choices": [{"index": 0, "message": {"role": "assistant", "content": "HELLO"}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}})
@@ -234,7 +235,7 @@ def test_retired_openai_selection_sends_offline_without_litellm_model_map():
     assert out.returncode == 0, out.stderr[-2000:]
     result = json.loads(out.stdout.strip().splitlines()[-1])
     assert result == {"text": "HELLO", "saved": "o4-mini",
-                      "sent": [["api.openai.com", "/v1/chat/completions", "gpt-6.1-terra"]]}
+                      "sent": [["api.openai.com", "/v1/chat/completions", "gpt-6.1-terra", True]]}
 
 
 @pytest.mark.parametrize('content,stop_reason', [
