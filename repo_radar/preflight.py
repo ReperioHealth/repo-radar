@@ -356,6 +356,10 @@ class PreflightSession:
             raise out.exc
         return out
 
+    def run_async(self, coroutine):
+        """Run a cancellable full-build request on the sync's existing event loop."""
+        return self._loop.submit(coroutine)
+
 
 def anthropic_count_body(request):
     """The Count Tokens request for a chat request to an Anthropic model, built with the same litellm

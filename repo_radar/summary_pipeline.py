@@ -4,9 +4,8 @@ their model work.
 Both strategies share three things. Executor prepares a complete request (counted exactly as it will be
 sent), reserves a whole wave before any of it goes out, sends it and settles every launched request
 exactly once. map_reduce is the one ordered driver: a request per piece, then levels of reduction until
-the adapter is ready, with the app owning which pieces each result covers. Nothing is retried and no
-provider is switched: any failure stops further work, accounts for what was already launched, and
-leaves the previous document in place.
+the adapter is ready, with the app owning which pieces each result covers. Full builds can retry a
+transport failure once. Other failures stop further work and leave the previous document in place.
 
 Two adapters keep what differs. Pipeline updates a document from a Git diff: one short call per diff
 page, JSON notes merged in deterministic bounded groups, and a final short conversation that returns the
@@ -26,7 +25,7 @@ from pathlib import Path
 
 from repo_radar import incremental_metadata as im
 from repo_radar import metadata_snapshot as snap
-from repo_radar.metadata_budget import AttemptLimitReached, BudgetError, LedgerWriteError
+from repo_radar.metadata_budget import AttemptLimitReached, BudgetError, LedgerWriteError, request_key
 
 PROMPT_VERSION = 'incremental-map-reduce/2'
 
@@ -215,10 +214,12 @@ class Executor:
     bounds counting and sending for the whole attempt. With `conservative_cost`, a request whose count isn't
     authoritative reserves the model's whole input limit, since a local estimate is no bound on a bill."""
 
-    def __init__(self, model, session, budget, identity, deadline=None, clock=None, width=1, conservative_cost=False):
+    def __init__(self, model, session, budget, identity, deadline=None, clock=None, width=1, conservative_cost=False,
+                 full_build=False):
         self.model, self.session, self.budget, self.identity = model, session, budget, identity
         self.deadline, self.clock = deadline, clock or time.monotonic
         self.width, self.conservative_cost = width, conservative_cost
+        self.full_build = full_build
         self.calls = []          # one record per launched request
 
     def unpaid(self):
@@ -269,6 +270,15 @@ class Executor:
         """Reserve `items` together, send them concurrently and account for every one, whatever else went
         wrong. Returns (turns, failure): a turn per item, None where it wasn't sent or its send failed, and the
         first thing that must stop further work. A wave refused before sending is just that failure."""
+        turns, failure = self._wave(items)
+        if self.full_build and failure is not None:
+            from repo_radar import llm
+            from repo_radar.spending import SpendingStopped
+            if not isinstance(failure, (LedgerWriteError, SpendingStopped)) and llm.retryable_transport_failure(failure):
+                return self._wave(items, retry=True)
+        return turns, failure
+
+    def _wave(self, items, retry=False):
         from repo_radar import llm
         refused = [None] * len(items)
         try:
@@ -282,7 +292,10 @@ class Executor:
                 return refused, im.StaleUpdate(f"{item.stage} {item.id} ({item.tokens:,} tokens) would not fit "
                                                f"its {item.limit:,} token limit")
         try:
-            reservations = self.budget.reserve_many([(self.identity(i), i.reserve_tokens, i.output) for i in items])
+            reservations = self.budget.reserve_many([
+                ({'retry_of': self.identity(i)} if retry else self.identity(i), i.reserve_tokens, i.output)
+                for i in items
+            ])
         except BudgetError as e:
             if isinstance(e, AttemptLimitReached) and not self.unpaid():
                 self.budget.extra['limit_stop'] = True   # stopped by its own limit after paying: see FullBuild.estimate
@@ -293,7 +306,12 @@ class Executor:
             started = time.monotonic()
             timeout = item.seconds if left is None else min(item.seconds, left)
             try:
-                turn = llm.call_model_turn(item.request, timeout)
+                if self.full_build:
+                    turn = llm.call_model_turn(item.request, timeout, wall_clock=True,
+                                               run_async=getattr(self.session, 'run_async', None),
+                                               check_dispatch=self.budget.check_dispatch)
+                else:
+                    turn = llm.call_model_turn(item.request, timeout)
             except Exception as error:
                 charge = llm.error_charge(error)
                 if charge is not None:
@@ -333,7 +351,7 @@ class Executor:
                                'input_tokens': turn.usage.input_tokens if turn.usage else None,
                                'output_tokens': turn.usage.output_tokens if turn.usage else None})
             turns.append(turn)
-        failure = send_error or storage_error
+        failure = (storage_error or send_error) if self.full_build else (send_error or storage_error)
         if failure is None and self.budget.unknown_calls > unknown_before:   # unknown, or not fully known
             failure = im.StaleUpdate("a reply's cost is unknown, so its full reservation stays counted; stopping before "
                                      "any further paid request")
@@ -361,17 +379,17 @@ def _settle_wave(adapter, items, accept):
     return results
 
 
-def map_reduce(adapter, pieces):
+def map_reduce(adapter, pieces, saved=()):
     """Map every piece, then reduce level by level until adapter.ready(nodes, level).
 
-    Pieces are sent in order, in waves of the executor's width. At each level the adapter's own grouping
+    Pieces after the saved prefix are sent in order, in waves of the executor's width. At each level the adapter's own grouping
     policy splits the nodes into contiguous groups; each group of two or more becomes one reduction, and a
     lone node passes through unchanged unless it is the level's only group, which is the final reduction.
     Coverage belongs to the app: a reduced node covers exactly its children's pieces, whatever the model
     repeated. A level that doesn't reduce the number of nodes stops the attempt."""
     width = adapter.executor.width
-    nodes = []
-    for start in range(0, len(pieces), width):
+    nodes = list(saved)
+    for start in range(len(nodes), len(pieces), width):
         batch = pieces[start:start + width]
         items = [adapter.map_item(piece) for piece in batch]
         nodes += _settle_wave(adapter, items, lambda i, item, turn: adapter.map_node(batch[i], item, turn))
@@ -1033,7 +1051,8 @@ class FullBuild:
 
     def __init__(self, full_name, files, model, session, budget, log=None):
         self.full_name, self.files, self.model, self.budget = full_name, files, model, budget
-        self.executor = Executor(model, session, budget, lambda item: item.request, width=1, conservative_cost=True)
+        self.executor = Executor(model, session, budget, lambda item: item.request, conservative_cost=True,
+                                 full_build=True)
         self.log = log or (lambda *a, **k: None)
         self.nodes = []
         self.sent = 0                # requests started, for saying where a failure happened
@@ -1041,6 +1060,8 @@ class FullBuild:
         self.where, self.record = 'full', None
         self._groups = {}            # the counted reduction requests of the current level, by group index
         self._raw = {}               # each started request's unpadded counted input, by id (cost_ratio)
+        self.analyses = []           # a validated prefix of completed chunks, in plan order
+        self.save_analyses = None
 
     # ---- requests --------------------------------------------------------------------------------
 
@@ -1221,8 +1242,16 @@ class FullBuild:
     def map_item(self, chunk):
         return self._start(chunk.item, chunk.index, chunk.total)
 
-    def map_node(self, chunk, item, turn):
-        return Node(item.id, frozenset({chunk.index}), frozenset(), None, self._text(turn))
+    def map_node(self, chunk, _item, turn):
+        text = self._text(turn)
+        if self.save_analyses is not None:
+            self.analyses.append(_scrub(text))
+            self.save_analyses(self.analyses)
+        return self._chunk_node(chunk, text)
+
+    @staticmethod
+    def _chunk_node(chunk, text):
+        return Node(chunk.item.id, frozenset({chunk.index}), frozenset(), None, text)
 
     def ready(self, nodes, level):
         return level > 0 and len(nodes) == 1
@@ -1292,6 +1321,19 @@ class FullBuild:
         items = [plan.single] if plan.single else [chunk.item for chunk in plan.chunks]
         return sum(1 for item in items if item.rough), len(items)
 
+    def fingerprint(self, plan, baseline_sha):
+        """Hash the ordered requests and the baseline, which changes as soon as a build publishes."""
+        from repo_radar import llm
+        requests = [request_key('chunk', chunk.item.request) for chunk in plan.chunks]
+        synthesis = llm._build_synthesis_prompt(self.full_name, [])
+        return request_key('full-rebuild/1', [im.SEMANTIC_POLICY, baseline_sha, requests, synthesis])
+
+    def _remaining_items(self, plan):
+        return [plan.single] if plan.single else [chunk.item for chunk in plan.chunks[len(self.analyses):]]
+
+    def _synthesis_uses_estimates(self, plan):
+        return any(chunk.item.reserve_tokens != chunk.item.tokens for chunk in plan.chunks)
+
     def allowance(self, plan):
         """What a full-only attempt is admitted for (metadata_budget.full_allowance): the plan's counted
         requests and, for chunks, the bounded synthesis at this adapter's input ceiling and output limit, with
@@ -1301,14 +1343,13 @@ class FullBuild:
         from repo_radar import llm
         from repo_radar.metadata_budget import full_allowance
         from repo_radar.model_catalog import acceptance_budget, get_caps
-        items = [plan.single] if plan.single else [chunk.item for chunk in plan.chunks]
+        items = self._remaining_items(plan)
         synthesis = None
         if plan.chunks:
             output = llm.output_budget(self.model, llm.SYNTHESIS_OUTPUT_TOKENS)
             ceiling = min(FULL_INPUT_TARGET, acceptance_budget(self.model, output))
-            estimated = any(item.reserve_tokens != item.tokens for item in items)
             caps = get_caps(self.model)
-            reserve = caps.max_input if estimated and caps is not None else ceiling
+            reserve = caps.max_input if caps is not None and self._synthesis_uses_estimates(plan) else ceiling
             calls = min(llm.SYNTHESIS_MAX_CALLS, max(1, len(plan.chunks) - 1))
             synthesis = (calls, ceiling, output, reserve)
         return full_allowance(self.budget.rates, [(i.tokens, i.output, i.reserve_tokens) for i in items], synthesis)
@@ -1339,15 +1380,14 @@ class FullBuild:
         if rates is None:
             return None
         margin = max(ESTIMATE_MARGIN, 1.05 * ratio) if ratio else ESTIMATE_MARGIN
-        items = [plan.single] if plan.single else [chunk.item for chunk in plan.chunks]
-        estimated = any(item.reserve_tokens != item.tokens for item in items)
+        items = self._remaining_items(plan)
         spent = estimate = 0.0
         for item in items:
             estimate = max(estimate, spent + self.budget.upper_bound(item.reserve_tokens, item.output))
             spent += self._raw_tokens(item) * rates.input * margin
         if plan.chunks:
             caps = get_caps(self.model)
-            reserve = caps.max_input if estimated and caps is not None else 0
+            reserve = caps.max_input if caps is not None and self._synthesis_uses_estimates(plan) else 0
             estimate = max(estimate, spent + self.budget.upper_bound(
                 reserve, llm.output_budget(self.model, llm.SYNTHESIS_OUTPUT_TOKENS)))
         return estimate
@@ -1374,7 +1414,8 @@ class FullBuild:
             return node.text
         chunks = plan.chunks
         self.log(f"{len(chunks)} chunks")
-        nodes = map_reduce(self, chunks)
+        saved = [self._chunk_node(chunk, text) for chunk, text in zip(chunks, self.analyses)]
+        nodes = map_reduce(self, chunks, saved)
         if len(nodes) != 1 or nodes[0].pages != frozenset(range(1, len(chunks) + 1)):
             raise im.StaleUpdate("full synthesis: the result doesn't cover every chunk")
         return nodes[0].text
