@@ -181,6 +181,25 @@ def write_state(pristine_dir, cache_name, state):
     _write_private(state_path(pristine_dir, cache_name), json.dumps(state, indent=2, sort_keys=True))
 
 
+def _read_full_checkpoint(path, model):
+    if path is None:
+        return None
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    fingerprint, analyses = data.get('fingerprint'), data.get('analyses')
+    if (isinstance(fingerprint, dict) and fingerprint.get('model') == model
+            and isinstance(fingerprint.get('target'), str) and snap.SHA.fullmatch(fingerprint['target'])
+            and isinstance(fingerprint.get('plan'), str) and re.fullmatch(r'[0-9a-f]{64}', fingerprint['plan'])
+            and isinstance(analyses, list) and analyses
+            and all(isinstance(text, str) and text.strip() for text in analyses)):
+        return data
+    return None
+
+
 # ---- what to do --------------------------------------------------------------------------------------
 
 def _full_build(doc, state, model):
@@ -752,7 +771,7 @@ def pinned_files(snapshot, exclusions):
 
 
 def run_full(repo_path, full_name, target, model, session, budget, baseline=None, *, inherited,
-             estimate_allowance=False, cost_ratio=None):
+             estimate_allowance=False, cost_ratio=None, checkpoint=None, baseline_sha=None, pin_target=None):
     """A complete document built from the pinned commit by the shared summary pipeline's full adapter
     (summary_pipeline.FullBuild), with the existing full-generation prompts and output format. Never written
     directly: the caller publishes it. `inherited` is the previous document's credential exclusions
@@ -761,8 +780,8 @@ def run_full(repo_path, full_name, target, model, session, budget, baseline=None
 
     On Gemini, thinking and the visible answer share the output limit, so every call asks for low thinking
     in the counted request, leaving more room to answer; that makes truncation less likely, not impossible.
-    A truncated reply is still rejected, with nothing retried. budget.extra['full_stage'] says which call was
-    last attempted and how it ended: set before each send, finished after its settlement.
+    A truncated reply is still rejected. Transport failures can be retried once inside the same allowance.
+    budget.extra['full_stage'] says which call was last attempted and how it ended.
 
     The build's first stage is prepared (counted and fitted, nothing sent) before the attempt is admitted
     against the weekly cap, and that same plan is what's sent. An opted-in repository's rebuild is admitted for
@@ -775,19 +794,45 @@ def run_full(repo_path, full_name, target, model, session, budget, baseline=None
     from repo_radar import summary_pipeline
     from repo_radar.metadata import parse_llm_response, degradation_reasons
 
-    target_snap = snap.GitSnapshot(repo_path, target)
-    base_manifest, changes = None, ()
-    if baseline:
-        base_manifest = snap.GitSnapshot(repo_path, baseline).manifest()
-        changes = snap.changes_between(repo_path, baseline, target)
-    exclusions = snap.credential_exclusions(inherited, base_manifest, target_snap.manifest(), changes)
-    files, omitted, outside, tests = pinned_files(target_snap, exclusions)
-    if not files:
-        raise StaleUpdate("no analyzable source")
+    def prepare(commit):
+        target_snap = snap.GitSnapshot(repo_path, commit)
+        base_manifest, changes = None, ()
+        if baseline:
+            base_manifest = snap.GitSnapshot(repo_path, baseline).manifest()
+            changes = snap.changes_between(repo_path, baseline, commit)
+        exclusions = snap.credential_exclusions(inherited, base_manifest, target_snap.manifest(), changes)
+        files, omitted, outside, tests = pinned_files(target_snap, exclusions)
+        if not files:
+            raise StaleUpdate("no analyzable source")
+        build = summary_pipeline.FullBuild(full_name, files, model, session, budget)
+        return build, build.prepare(), exclusions, omitted, outside, tests
+
     budget.extra['pipeline_version'] = PIPELINE_VERSION
     from repo_radar.metadata_budget import FULL_CAP_USD
-    build = summary_pipeline.FullBuild(full_name, files, model, session, budget)
-    plan = build.prepare()
+    saved = _read_full_checkpoint(checkpoint, model)
+    candidates = [target]
+    if saved and pin_target is not None:
+        original = saved['fingerprint']['target']
+        if (original != target and snap.is_ancestor(repo_path, original, target)
+                and (not baseline or snap.is_ancestor(repo_path, baseline, original))):
+            candidates.insert(0, original)
+    for commit in candidates:
+        try:
+            build, plan, exclusions, omitted, outside, tests = prepare(commit)
+        except (snap.GitError, StaleUpdate):
+            if commit == target:
+                raise
+            continue
+        fingerprint = None
+        if checkpoint is not None and plan.chunks:
+            fingerprint = {'target': commit, 'model': model, 'plan': build.fingerprint(plan, baseline_sha)}
+            if saved and saved['fingerprint'] == fingerprint and len(saved['analyses']) <= len(plan.chunks):
+                build.analyses = saved['analyses']
+        if commit == target or build.analyses:
+            break
+    if fingerprint is not None:
+        build.save_analyses = lambda analyses: _write_private(
+            checkpoint, json.dumps({'fingerprint': fingerprint, 'analyses': analyses}))
     allowance = build.allowance(plan) if estimate_allowance else FULL_CAP_USD
     estimate = build.estimate(plan, cost_ratio)
     rough, requests = build.rough_counts(plan)
@@ -803,10 +848,15 @@ def run_full(repo_path, full_name, target, model, session, budget, baseline=None
                                  f"limit (at {_usd(rate)} per million input tokens); nothing was spent{measured}")
     budget.acquire(allowance)   # ready to send: admitted against the weekly cap before the first call
     budget.extra['admitted_usd'] = allowance   # only once it was admitted
+    if commit != target:
+        pin_target(commit)
+    resumed = bool(build.analyses)
     try:
         text = build.run(plan)
-    finally:   # what it cost corrects the next estimate (update_repository keeps it)
-        budget.extra['cost_ratio'] = build.cost_ratio()
+    finally:
+        # A resumed attempt pays for reductions but only some chunks. Keep the previous full-build estimate.
+        if not resumed:
+            budget.extra['cost_ratio'] = build.cost_ratio()
     parsed = parse_llm_response(text)
     problems = degradation_reasons(parsed)
     if problems or not parsed['analysis'].strip():
@@ -1072,6 +1122,7 @@ def update_repository(pristine_dir, repo_path, cache_name, repo_config, model, s
     deadline = snap.Deadline(ATTEMPT_SECONDS, clock or time.monotonic)   # selection, preparation and sends share it
     now = now or datetime.now()
     full_name = repo_config['full_name']
+    checkpoint = state_path(pristine_dir, cache_name).with_suffix('.full-build')
     decision = budget = attempt = target = None
     committed = False
     update_limit = float(update_limit_usd) if valid_incremental_update_limit(update_limit_usd) else INCREMENTAL_CAP_USD
@@ -1174,11 +1225,21 @@ def update_repository(pristine_dir, repo_path, cache_name, repo_config, model, s
                                                                 budget, log=log, deadline=deadline)
         else:
             candidate, full_budget = None, budget
+
+            def pin_target(commit):
+                nonlocal target, decision
+                target = commit
+                decision = decision._replace(target=commit)
+                attempt['target_commit'] = commit
+                write_state(pristine_dir, cache_name, attempt)
+
+            resume = {} if run_full_fn else {'checkpoint': checkpoint, 'baseline_sha': attempt['baseline_doc_sha256'],
+                                             'pin_target': pin_target}
             try:
                 candidate = (run_full_fn or run_full)(repo_path, full_name, target, model, session, budget,
                                                       baseline=document_commit(repo_path, doc), inherited=inherited,
                                                       estimate_allowance=not allow_incremental,
-                                                      cost_ratio=_valid_ratio(state.get(REBUILD_COST_RATIO)))
+                                                      cost_ratio=_valid_ratio(state.get(REBUILD_COST_RATIO)), **resume)
             except (RebuildRefused, WeeklyCapRefused) as refusal:
                 # Refused before anything was admitted or sent: the daily update runs in its place when a diff from
                 # the current document is possible. Any rebuild the estimate refuses qualifies; a weekly-cap refusal
@@ -1257,6 +1318,11 @@ def update_repository(pristine_dir, repo_path, cache_name, repo_config, model, s
         write_state(pristine_dir, cache_name, attempt)
         write_text_atomic(document_path(pristine_dir, cache_name), text)   # the commit point
         committed = True
+        if decision.strategy == 'full':
+            try:
+                checkpoint.unlink(missing_ok=True)
+            except OSError as e:
+                log(f"Could not remove the full rebuild checkpoint ({type(e).__name__})")
         _link(pristine_dir, full_name, cache_name)
         published = load_document(pristine_dir, cache_name)   # compared and hashed as readers see it
         change_error = write_summary_change(pristine_dir, cache_name, full_name, current.text if current else None,

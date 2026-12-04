@@ -3,6 +3,7 @@
 Disposable Git repositories and a fake provider at the HTTP transport (sends) and at the Count Tokens
 client (counts). Sockets are blocked, keys are fake, nothing is paid for.
 """
+import asyncio
 import base64
 import json
 import os
@@ -38,6 +39,7 @@ def offline(monkeypatch):
     for var in ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY'):
         monkeypatch.setenv(var, 'test-not-a-key')
     monkeypatch.setenv('AI_MODEL', MODEL)
+    monkeypatch.setenv('DISABLE_AIOHTTP_TRANSPORT', 'True')
 
 
 class Provider:
@@ -64,6 +66,9 @@ class Provider:
             reply = reply(body) if callable(reply) else reply
             return reply if isinstance(reply, httpx.Response) else httpx.Response(200, json=reply)
 
+        async def handle_async(transport, request):
+            return handle(transport, request)
+
         class CountClient:
             async def post(self, url, headers=None, json=None, timeout=None):
                 provider.counts.append(json)
@@ -74,6 +79,7 @@ class Provider:
 
         import litellm.llms.anthropic.count_tokens.handler as count_handler
         monkeypatch.setattr(httpx.HTTPTransport, 'handle_request', handle)
+        monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', handle_async)
         monkeypatch.setattr(count_handler, 'get_async_httpx_client', lambda **k: CountClient())
 
     def messages(self):
@@ -963,7 +969,11 @@ class GeminiFake:
                 with lock:
                     fake.in_flight -= 1
 
+        async def handle_async(transport, request):
+            return handle(transport, request)
+
         monkeypatch.setattr(httpx.HTTPTransport, 'handle_request', handle)
+        monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', handle_async)
 
     def stage(self, stage):
         return [(text, body) for s, text, body in self.sends if s == stage]
@@ -1723,6 +1733,101 @@ def full_build(pristine, repo, session, model=GEMINI, **kw):
                                 **kw)
 
 
+@pytest.mark.parametrize('second_fails', [False, True], ids=['retry-succeeds', 'retry-drops'])
+def test_full_build_cancels_a_hanging_http_request_before_retrying(monkeypatch, tmp_path, second_fails):
+    from repo_radar import spending as sp
+
+    repo, _base, pristine = setup_pristine(monkeypatch, tmp_path)
+    monkeypatch.setattr(im, 'REQUEST_SECONDS', 0.5)
+    traffic = []
+
+    class HangingBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{'
+            try:
+                await asyncio.sleep(3)
+                traffic.append('read continued')
+            finally:
+                traffic.append('cancelled')
+
+        async def aclose(self):
+            traffic.append('closed')
+
+    async def send(transport, request):
+        assert request.url.host == 'generativelanguage.googleapis.com'
+        traffic.append('send')
+        if len(traffic) == 1:
+            return httpx.Response(200, stream=HangingBody())
+        if second_fails:
+            raise httpx.RemoteProtocolError('the server disconnected', request=request)
+        return gemini_text(FULL_REPLY)
+
+    GeminiFake(monkeypatch, lambda *_: FULL_REPLY)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', send)
+    spending = sp.Spending('stable', store=sp.Store(tmp_path / 'spending'), policy=lambda: (True, 75.0))
+    with PreflightSession() as session:
+        outcome = full_build(pristine, repo, session, spending=spending)
+
+    assert traffic == ['send', 'cancelled', 'closed', 'send']
+    assert outcome.status == ('failed' if second_fails else 'published') and outcome.usage['calls'] == 2, outcome
+    assert outcome.usage['unknown_cost_calls'] == (2 if second_fails else 1)
+    assert (outcome.usage['known_cost_usd'] > 0) == (not second_fails)
+    [attempt] = json.loads((tmp_path / 'spending' / sp.LEDGER_NAME).read_text())['attempts'].values()
+    assert [send['status'] for send in attempt['sends'].values()] == ['unknown', 'unknown' if second_fails else 'settled']
+    week = sp.summary(spending.store, spending.policy)
+    assert week['recorded_usd'] == pytest.approx(outcome.usage['known_cost_usd'], abs=1e-5)
+
+
+def test_full_build_resumes_missing_chunks_from_the_original_commit(monkeypatch, tmp_path):
+    repo, base, pristine = setup_pristine(monkeypatch, tmp_path)
+    repo.write('src/m9.py', 'marker = "original pinned content"\n')
+    target = repo.commit('build target')
+    counts = FileCounts(30_000)
+    cut_off = gemini_text('partial analysis', finish='MAX_TOKENS')
+    fake = GeminiFake(monkeypatch, lambda _stage, prompt:
+                      cut_off if '(chunk 2/3)' in prompt else 'analysis saved from chunk one')
+    failed = full_build(pristine, repo, counts)
+    assert failed.status == 'failed' and len(fake.sends) == 2, failed
+    assert im.load_document(pristine, 'app-abc1234').info['last_commit'] == base
+    checkpoint = pristine / im.STATE_DIR_NAME / 'app-abc1234.full-build'
+    saved = json.loads(checkpoint.read_text())
+    assert set(saved) == {'fingerprint', 'analyses'} and saved['analyses'] == ['analysis saved from chunk one']
+
+    repo.write('src/m9.py', 'marker = "new HEAD content"\n')
+    repo.commit()
+    repo.write('src/m9.py', 'marker = "uncommitted content"\n')
+    fake = GeminiFake(monkeypatch, lambda _stage, prompt:
+                      FULL_REPLY if 'Please synthesize' in prompt else 'analysis from resumed chunk')
+    resumed = im.update_repository(pristine, repo.path, 'app-abc1234', REPO_CONFIG, GEMINI, counts, now=NOW)
+    assert resumed.status == 'published' and resumed.target == target, resumed
+    assert resumed.usage['calls'] == 3
+    second, third, synthesis = [prompt for _stage, prompt, _body in fake.sends]
+    assert '(chunk 2/3)' in second and '(chunk 3/3)' in third and 'original pinned content' in third
+    assert 'analysis saved from chunk one' in synthesis and 'Please synthesize' in synthesis
+    assert im.load_document(pristine, 'app-abc1234').info['last_commit'] == target
+    assert not checkpoint.exists()
+
+
+@pytest.mark.parametrize('change', ['model', 'chunking'])
+def test_full_build_ignores_saved_chunks_from_a_different_plan(monkeypatch, tmp_path, change):
+    repo, _base, pristine = setup_pristine(monkeypatch, tmp_path)
+    cut_off = gemini_text('partial analysis', finish='MAX_TOKENS')
+    GeminiFake(monkeypatch, lambda _stage, prompt:
+               cut_off if '(chunk 2/3)' in prompt else 'old chunk analysis')
+    assert full_build(pristine, repo, FileCounts(30_000)).status == 'failed'
+
+    model = 'gemini/gemini-3.5-flash' if change == 'model' else GEMINI
+    counts = FileCounts(30_000 if change == 'model' else 50_000)
+    fake = GeminiFake(monkeypatch, lambda _stage, prompt:
+                      FULL_REPLY if 'Please synthesize' in prompt else 'new chunk analysis')
+    rebuilt = full_build(pristine, repo, counts, model=model)
+    assert rebuilt.status == 'published', rebuilt
+    prompts = [prompt for _stage, prompt, _body in fake.sends]
+    total = 3 if change == 'model' else 5
+    assert len(prompts) == total + 1 and f'(chunk 1/{total})' in prompts[0]
+    assert 'old chunk analysis' not in prompts[-1]
+
+
 def test_a_truncated_full_synthesis_is_rejected_with_low_thinking_and_says_where(monkeypatch, tmp_path):
     repo, _base, pristine = setup_pristine(monkeypatch, tmp_path)
     old = im.load_document(pristine, 'app-abc1234')
@@ -1785,18 +1890,18 @@ def test_a_full_build_stops_before_a_request_that_could_pass_its_cap(monkeypatch
     assert im.REBUILD_COST_RATIO not in metadata.read_attempt_state(pristine, 'app-abc1234')
     assert usage['cost_ratio'] > im.RATIO_RANGE[1]
 
-    # Cheap replies, in a normal sync's weekly record: the same build finishes under the cap, with every chunk
-    # and one reduction. It was admitted for the whole $40, recorded each reply once inside that hold, and
+    # Cheap replies, in a normal sync's weekly record: the same build finishes under the cap, with two remaining
+    # chunks and one reduction. It was admitted for the whole $40, recorded each reply once inside that hold, and
     # closing released the rest.
     from repo_radar import spending as sp
     record = sp.Spending('stable', store=sp.Store(tmp_path / 'spending'), policy=lambda: (True, 75.0))
     fake = GeminiFake(monkeypatch, lambda stage, text: FULL_REPLY if 'Please synthesize' in text else '## Analysis\nTwo files.\n')
     outcome = full_build(pristine, repo, counts, spending=record)
     assert outcome.status == 'published', outcome
-    assert len(fake.sends) == 6 and outcome.usage['calls'] == 6 and outcome.usage['cost_usd'] < 1
+    assert len(fake.sends) == 3 and outcome.usage['calls'] == 3 and outcome.usage['cost_usd'] < 1
     assert im.load_document(pristine, 'app-abc1234').info['pipeline_version'] == im.PIPELINE_VERSION
     [attempt] = json.loads((tmp_path / 'spending' / sp.LEDGER_NAME).read_text())['attempts'].values()
-    assert (attempt['allowance'], attempt['status'], len(attempt['sends'])) == (40_000_000, 'closed', 6)
+    assert (attempt['allowance'], attempt['status'], len(attempt['sends'])) == (40_000_000, 'closed', 3)
     week = sp.summary(record.store, record.policy)
     assert week['recorded_usd'] == pytest.approx(outcome.usage['cost_usd'], abs=1e-5) and week['reserved_usd'] == 0
 
@@ -1843,7 +1948,7 @@ def test_a_protected_rate_limit_gives_its_share_back_and_still_fails(monkeypatch
     charged._hidden_params = {'response_cost': 0.0001}
     billed = sp.Spending('stable', store=sp.Store(tmp_path / 'charged'), policy=lambda: (True, 75.0))
     with monkeypatch.context() as m:
-        m.setattr(llm, 'call_model_turn', lambda request, timeout: (_ for _ in ()).throw(charged))
+        m.setattr(llm, 'call_model_turn', lambda *a, **k: (_ for _ in ()).throw(charged))
         outcome = full_build(pristine, repo, FileCounts(10), spending=billed)
     assert outcome.status == 'failed' and outcome.usage['refused_calls'] == 0, outcome
     assert outcome.usage['known_cost_usd'] == pytest.approx(0.0001) and outcome.usage['retained_reservation_usd'] > 0
@@ -2164,9 +2269,9 @@ def test_a_weekly_rebuild_estimated_over_its_limit_waits_while_the_daily_update_
 def test_a_wrong_admission_is_paid_for_once(monkeypatch, tmp_path):
     """Replies near the counted input with near-maximum output: the estimate fits a $1.76 limit but the bill
     doesn't, so the existing stop ends the rebuild before its reduction, after paying for every chunk. What that
-    cost is remembered, so the next syncs refuse the same rebuild before spending and the daily update runs,
+    cost is remembered, so the next syncs refuse a new plan before spending and the daily update runs,
     even after a daily update publishes a new document. A higher limit admits it again."""
-    from repo_radar import metadata_budget
+    from repo_radar import llm, metadata_budget
     _on_date(monkeypatch, (2026, 11, 12))
     monkeypatch.setattr(metadata_budget, 'FULL_CAP_USD', 1.76)
     repo, pristine, fake = _weekly_rebuild_due(monkeypatch, tmp_path, change=False, chunk=(91_000, 8_000))
@@ -2178,6 +2283,8 @@ def test_a_wrong_admission_is_paid_for_once(monkeypatch, tmp_path):
     paid, ratio = first.usage['known_cost_usd'], state[im.REBUILD_COST_RATIO]
     assert state['consecutive_failures'] == 1 and ratio == first.usage['cost_ratio'] > 1.25
 
+    original_prompt = llm._build_analysis_prompt
+    monkeypatch.setattr(llm, '_build_analysis_prompt', lambda *args: original_prompt(*args) + '\nUpdated instruction.')
     repo.write('src/m1.py', 'changed = True\n')
     repo.commit('one change')
     fake.sends.clear()
@@ -2188,7 +2295,6 @@ def test_a_wrong_admission_is_paid_for_once(monkeypatch, tmp_path):
     assert 'uses what the last rebuild cost' in state[im.REBUILD_WAITING]
     estimate = float(re.search(r'estimated at \$(\d+\.\d\d)', state[im.REBUILD_WAITING]).group(1))
     from repo_radar.model_catalog import get_caps
-    from repo_radar import llm
     reduction = Budget(GEMINI).upper_bound(get_caps(GEMINI).max_input, llm.output_budget(GEMINI, llm.SYNTHESIS_OUTPUT_TOKENS))
     assert estimate >= round(1.05 * paid + reduction, 2) > 1.76   # at least what it paid, plus the refused reservation
     assert 'rebuild waiting' in _index(pristine)

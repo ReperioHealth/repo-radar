@@ -147,7 +147,7 @@ def full_allowance(rates, requests, synthesis=None):
     max(ESTIMATE_MARGIN * estimate, ESTIMATE_MARGIN * (estimate - its estimate) + its reservation), rounded up
     to a microdollar and at most FULL_CAP_USD. Without rates or counts it is FULL_CAP_USD, which never authorizes
     an unpriced send. An app-side estimate, not a bill bound."""
-    if rates is None or not requests or any(tokens is None for tokens, _output, _reserve in requests):
+    if rates is None or not (requests or synthesis) or any(tokens is None for tokens, _output, _reserve in requests):
         return FULL_CAP_USD
 
     def cost(tokens, output):

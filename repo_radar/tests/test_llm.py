@@ -143,25 +143,31 @@ def stub_http(monkeypatch):
             "content": [{"type": "thinking", "thinking": "", "signature": "s"}, {"type": "text", "text": "HELLO"}],
             "usage": {"input_tokens": 5, "output_tokens": 3}})
 
+    async def handle_async(self, request):
+        return handle(self, request)
+
     monkeypatch.setattr(httpx.HTTPTransport, 'handle_request', handle)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', handle_async)
+    monkeypatch.setenv('DISABLE_AIOHTTP_TRANSPORT', 'True')
     for var in ('OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY'):
         monkeypatch.setenv(var, 'test-not-a-key')
     return sent
 
 
-def send(model, max_tokens):
+def send(model, max_tokens, *, wall_clock=False):
     """One single-prompt request through the one sender, as the full adapter builds it."""
     conversation = llm.Conversation(model, None)
     conversation.add_user('hi')
-    return llm.call_model_turn(conversation.request(max_tokens), 60)
+    return llm.call_model_turn(conversation.request(max_tokens), 60, wall_clock=wall_clock)
 
 
-def test_responses_send_works_without_the_mcp_package(stub_http):
+@pytest.mark.parametrize('wall_clock', [False, True])
+def test_responses_send_works_without_the_mcp_package(stub_http, wall_clock):
     # litellm 1.106.0 added proxy/_experimental/mcp_server/catalog.py, which imports `mcp` at module
     # level, and responses() imports it on every call, so every GPT Pro / Codex send fails with
     # "No module named mcp". Our locks don't include `mcp` (a proxy extra); this send must still work.
     assert importlib.util.find_spec('mcp') is None, 'run in a venv built from resources/pydeps'
-    assert send('gpt-5.5-pro', 8192).text == 'HELLO'
+    assert send('gpt-5.5-pro', 8192, wall_clock=wall_clock).text == 'HELLO'
     [(host, path, body)] = [s for s in stub_http if s[1].endswith('/responses')]
     assert host == 'api.openai.com'
     assert body['max_output_tokens'] == 8192
@@ -203,11 +209,15 @@ def handle(self, request):
         "choices": [{"index": 0, "message": {"role": "assistant", "content": "HELLO"}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}})
 httpx.HTTPTransport.handle_request = handle
+async def handle_async(self, request):
+    return handle(self, request)
+httpx.AsyncHTTPTransport.handle_async_request = handle_async
+os.environ["DISABLE_AIOHTTP_TRANSPORT"] = "True"
 sys.path.insert(0, sys.argv[1])
 from repo_radar import llm
 conversation = llm.Conversation(llm.get_ai_model(), None)
 conversation.add_user("hi")
-text = llm.call_model_turn(conversation.request(64), 60).text
+text = llm.call_model_turn(conversation.request(64), 60, wall_clock=True).text
 print(json.dumps({"text": text, "sent": sent, "saved": os.environ["AI_MODEL"]}))
 '''
 
