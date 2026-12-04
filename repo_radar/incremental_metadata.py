@@ -24,7 +24,7 @@ from pathlib import Path
 from repo_radar.config import DEFAULT_INCREMENTAL_FAILURE_STOP, DEFAULT_INCREMENTAL_FULL_REBUILD_DAYS
 from repo_radar.metadata import (STATE_DIR_NAME, PARSE_STATUS_OK, REBUILD_WAITING, SUMMARY_CHANGE_SCHEMA,
                                  UnsafeHeader, _header_value, parse_frontmatter, read_attempt_state,
-                                 summary_change_path, _parse_status_of, _safe_header_text)
+                                 summary_change_path, redact_secrets, _parse_status_of, _safe_header_text)
 from repo_radar import metadata_snapshot as snap
 
 # Bump when what a document means changes (prompt contract, edit protocol, collector rules), so
@@ -185,31 +185,42 @@ def _analysis_hash(text):
     return hashlib.sha256(text.encode('utf-8', errors='surrogatepass')).hexdigest()
 
 
-def _read_full_checkpoint(path, model, target):
-    if path is None or target is None:
+def _read_full_checkpoint(path, model):
+    if path is None:
         return None
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+    except (FileNotFoundError, IsADirectoryError, ValueError):
         return None
     if not isinstance(data, dict):
         return None
     fingerprint, analyses = data.get('fingerprint'), data.get('analyses')
-    if not (isinstance(fingerprint, dict) and fingerprint.get('model') == model
-            and fingerprint.get('target') == target and isinstance(analyses, list) and analyses):
+    target = fingerprint.get('target') if isinstance(fingerprint, dict) else None
+    if not (isinstance(target, str) and snap.SHA.fullmatch(target) and fingerprint.get('model') == model
+            and isinstance(fingerprint.get('plan'), str) and re.fullmatch(r'[0-9a-f]{64}', fingerprint['plan'])
+            and isinstance(analyses, list) and analyses):
         return None
     texts = []
     for analysis in analyses:
         text = analysis.get('text') if isinstance(analysis, dict) else None
         if not isinstance(text, str) or not text.strip() or _analysis_hash(text) != analysis.get('sha256'):
             return None
-        texts.append(text)
+        texts.append(redact_secrets(text))  # older checkpoints may predate a redaction rule
     return fingerprint, texts
 
 
 def _write_full_checkpoint(path, fingerprint, texts):
     analyses = [{'text': text, 'sha256': _analysis_hash(text)} for text in texts]
     _write_private(path, json.dumps({'fingerprint': fingerprint, 'analyses': analyses}))
+
+
+def _remove_full_checkpoint(path, log):
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as e:
+        log(f"Could not remove the full rebuild checkpoint ({type(e).__name__})")
+        return False
+    return True
 
 
 # ---- what to do --------------------------------------------------------------------------------------
@@ -784,7 +795,7 @@ def pinned_files(snapshot, exclusions):
 
 def run_full(repo_path, full_name, target, model, session, budget, baseline=None, *, inherited,
              estimate_allowance=False, cost_ratio=None, checkpoint=None, baseline_sha=None,
-             resume_target=None, pin_target=None):
+             pin_target=None, log=lambda *a: None):
     """A complete document built from the pinned commit by the shared summary pipeline's full adapter
     (summary_pipeline.FullBuild), with the existing full-generation prompts and output format. Never written
     directly: the caller publishes it. `inherited` is the previous document's credential exclusions
@@ -809,16 +820,15 @@ def run_full(repo_path, full_name, target, model, session, budget, baseline=None
     from repo_radar.metadata_budget import FULL_CAP_USD
     from repo_radar.spending import WeeklyCapRefused, to_micro, to_usd
 
+    base_manifest = snap.GitSnapshot(repo_path, baseline).manifest() if baseline else None
+
     def prepare(commit):
         target_snap = snap.GitSnapshot(repo_path, commit)
-        base_manifest, changes = None, ()
-        if baseline:
-            base_manifest = snap.GitSnapshot(repo_path, baseline).manifest()
-            changes = snap.changes_between(repo_path, baseline, commit)
+        changes = snap.changes_between(repo_path, baseline, commit) if baseline else ()
         exclusions = snap.credential_exclusions(inherited, base_manifest, target_snap.manifest(), changes)
         files, omitted, outside, tests = pinned_files(target_snap, exclusions)
         if not files:
-            raise StaleUpdate("no analyzable source")
+            return None
         build = summary_pipeline.FullBuild(full_name, files, model, session, budget)
         return build, build.prepare(), exclusions, omitted, outside, tests
 
@@ -855,38 +865,67 @@ def run_full(repo_path, full_name, target, model, session, budget, baseline=None
             requested = allowance
         budget.extra['admitted_usd'] = requested
 
+    def discard():
+        nonlocal checkpoint
+        if checkpoint is not None and not _remove_full_checkpoint(checkpoint, log):
+            checkpoint = None   # a checkpoint we could not remove must not block the new build's writes
+
     budget.extra['pipeline_version'] = PIPELINE_VERSION
-    saved = _read_full_checkpoint(checkpoint, model, resume_target)
+    try:
+        saved = _read_full_checkpoint(checkpoint, model)
+    except OSError as e:
+        raise StaleUpdate(f"Could not read the full rebuild checkpoint ({type(e).__name__})", warning=True) from None
     candidates = [(target, None)]
-    if (saved and pin_target is not None and snap.is_ancestor(repo_path, resume_target, target)
-            and (not baseline or snap.is_ancestor(repo_path, baseline, resume_target))):
+    resume_target = saved[0]['target'] if saved else None
+    # A full-only repository would need a whole new rebuild to catch up from an older commit.
+    if (resume_target and pin_target is not None
+            and (resume_target == target
+                 or not estimate_allowance and snap.is_ancestor(repo_path, resume_target, target))):
         candidates.insert(0, (resume_target, saved))
-    elif checkpoint is not None:
-        checkpoint.unlink(missing_ok=True)
+    else:
+        discard()
+    replace_after_admission = False
     for commit, previous in candidates:
-        if previous is None and pin_target is not None:
+        if pin_target is not None and not replace_after_admission:
             pin_target(commit)
         try:
-            build, plan, exclusions, omitted, outside, tests = prepare(commit)
-            fingerprint = None
-            if checkpoint is not None and plan.chunks:
-                fingerprint = {'target': commit, 'model': model, 'plan': build.fingerprint(plan, baseline_sha)}
-            if previous is not None:
-                saved_fingerprint, texts = previous
-                if fingerprint != saved_fingerprint or len(texts) > len(plan.chunks):
-                    raise StaleUpdate("the saved chunks no longer match this rebuild")
-                build.analyses = texts
-            admit(build, plan)
-        except (snap.GitError, StaleUpdate, WeeklyCapRefused):
+            prepared = prepare(commit)
+        except snap.GitError:
             if previous is None:
                 raise
-            checkpoint.unlink(missing_ok=True)
-        else:
-            break
-    if fingerprint is not None:
-        build.save_analyses = lambda texts: _write_full_checkpoint(checkpoint, fingerprint, texts)
-    if previous is not None:
+            discard()
+            continue
+        if prepared is None:
+            if previous is None:
+                raise StaleUpdate("no analyzable source")
+            discard()
+            continue
+        build, plan, exclusions, omitted, outside, tests = prepared
+        fingerprint = None
+        if checkpoint is not None and plan.chunks:
+            fingerprint = {'target': commit, 'model': model, 'plan': build.fingerprint(plan, baseline_sha)}
+        if previous is not None:
+            saved_fingerprint, texts = previous
+            if fingerprint != saved_fingerprint or len(texts) > len(plan.chunks):
+                discard()
+                continue
+            build.analyses = texts
+        try:
+            admit(build, plan)
+        except (RebuildRefused, WeeklyCapRefused) as refusal:
+            if previous is not None and isinstance(refusal, RebuildRefused):
+                replace_after_admission = True
+                continue
+            if previous is not None or replace_after_admission:
+                # Keep the saved work and stop before another strategy can replace the baseline.
+                raise StaleUpdate(str(refusal), warning=True) from None
+            raise
+        break
+    if replace_after_admission:
+        discard()
         pin_target(commit)
+    if checkpoint is not None and fingerprint is not None:
+        build.save_analyses = lambda texts: _write_full_checkpoint(checkpoint, fingerprint, texts)
     resumed = bool(build.analyses)
     try:
         text = build.run(plan)
@@ -1104,6 +1143,9 @@ def record_failure(pristine_dir, cache_name, full_name, reason, target=None, pha
     except Exception:
         state = {}
     full_due = _unfinished_full(state, doc)
+    first_build = doc is None and state.get('strategy') == 'full' and state.get('status') in UNFINISHED
+    if phase == 'git' and target is None and (full_due or first_build or state.get('phase') == 'git'):
+        target = state.get('target_commit')
     record = {**state, 'schema': 'repo-radar-metadata-attempt/1', 'full_name': full_name,
               'attempt_id': uuid.uuid4().hex, 'status': status, 'strategy': 'full' if full_due else None,
               'phase': phase, 'base_commit': doc.info.get('last_commit') if doc else None,
@@ -1212,10 +1254,6 @@ def update_repository(pristine_dir, repo_path, cache_name, repo_config, model, s
             return finish('failed', 'the repository has no commit')
         decision = decide(repo_path, full_name, doc, state, model, target, now, force=force,
                           full_rebuild_days=full_rebuild_days, deadline=deadline, allow_incremental=allow_incremental)
-        resume_target = state.get('target_commit') if decision.reason == UNFINISHED_REASON else None
-        if not isinstance(resume_target, str) or not snap.SHA.fullmatch(resume_target):
-            resume_target = None
-            checkpoint.unlink(missing_ok=True)
         if decision.adopt:
             state = {**state, 'adoption': decision.adopt}
         if decision.strategy == 'none':
@@ -1227,9 +1265,10 @@ def update_repository(pristine_dir, repo_path, cache_name, repo_config, model, s
         held = held_reason(state, doc, force, trigger, failure_stop)
         if held:
             # Nothing is attempted. The last failure's reason, usage and any full-rebuild debt stay on record.
+            prior_target = state.get('target_commit') if state.get('strategy') == 'full' else None
             state_error = _try_write_state(pristine_dir, cache_name,
                                            {**state, 'status': 'skipped', 'reason': held,
-                                            'target_commit': resume_target or target,
+                                            'target_commit': prior_target or target,
                                             'finished_at': datetime.now().isoformat()})
             return Outcome('skipped', decision.strategy, held, decision.base, target, {}, time.monotonic() - started,
                            state_error)
@@ -1237,7 +1276,7 @@ def update_repository(pristine_dir, repo_path, cache_name, repo_config, model, s
         attempt = {**state, 'schema': 'repo-radar-metadata-attempt/1', 'full_name': full_name,
                    'attempt_id': uuid.uuid4().hex, 'status': 'pending', 'strategy': decision.strategy,
                    'phase': 'update', 'decision_reason': decision.reason, 'base_commit': decision.base,
-                   'target_commit': resume_target or target, 'baseline_doc_sha256': doc.sha256 if doc else None,
+                   'target_commit': target, 'baseline_doc_sha256': doc.sha256 if doc else None,
                    'policy': SEMANTIC_POLICY, 'model': model, 'started_at': now.isoformat(), 'reason': None,
                    'generation_id': None, 'consecutive_failures': consecutive_failures(state, doc),
                    # A missing document keeps the streak's identity as it keeps the count, so a retry while
@@ -1277,7 +1316,7 @@ def update_repository(pristine_dir, repo_path, cache_name, repo_config, model, s
                     write_state(pristine_dir, cache_name, attempt)
 
             resume = {} if run_full_fn else {'checkpoint': checkpoint, 'baseline_sha': attempt['baseline_doc_sha256'],
-                                             'resume_target': resume_target, 'pin_target': pin_target}
+                                             'pin_target': pin_target, 'log': log}
             try:
                 candidate = (run_full_fn or run_full)(repo_path, full_name, target, model, session, budget,
                                                       baseline=document_commit(repo_path, doc), inherited=inherited,
@@ -1362,10 +1401,7 @@ def update_repository(pristine_dir, repo_path, cache_name, repo_config, model, s
         write_text_atomic(document_path(pristine_dir, cache_name), text)   # the commit point
         committed = True
         if decision.strategy == 'full':
-            try:
-                checkpoint.unlink(missing_ok=True)
-            except OSError as e:
-                log(f"Could not remove the full rebuild checkpoint ({type(e).__name__})")
+            _remove_full_checkpoint(checkpoint, log)
         _link(pristine_dir, full_name, cache_name)
         published = load_document(pristine_dir, cache_name)   # compared and hashed as readers see it
         change_error = write_summary_change(pristine_dir, cache_name, full_name, current.text if current else None,
