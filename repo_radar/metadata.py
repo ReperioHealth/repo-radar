@@ -185,8 +185,10 @@ MAX_DEGRADED_FILES = 20
 
 
 def _redact_credential(match):
-    value = match[2]
-    if value[0] in "\"'":
+    value, unterminated = match.group(2, 3)
+    if unterminated is not None:
+        value = unterminated
+    elif value[0] in "\"'":
         value = value[1:-1]
     return match[1] + '[REDACTED]' if len(value) >= 8 else match[0]
 
@@ -201,7 +203,8 @@ _REDACTIONS = (
     (re.compile(r'\b(?:Bearer|Basic)\s+[A-Za-z0-9._\-+/=]{20,}'), '[REDACTED authorization]'),
     (re.compile(r'(?i)\b((?:[a-z0-9]+[_-]+)*(?:api[_-]?key|secret|password|passwd|token|access[_-]?key)'
                 r'["\']?[ \t]*[:=][ \t]*)'
-                r'("(?:\\[^\r\n]|[^"\\\r\n])*"|\'(?:\\[^\r\n]|[^\'\\\r\n])*\'|[^\s"\'<>,;]{8,})'),
+                r'(?:("(?:\\[^\r\n]|[^"\\\r\n])*"|\'(?:\\[^\r\n]|[^\'\\\r\n])*\'|[^\s"\'<>,;]{8,})'
+                r'|["\']([^\r\n]*))'),
      _redact_credential),
 )
 

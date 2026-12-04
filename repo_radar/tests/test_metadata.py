@@ -314,11 +314,13 @@ def test_degraded_response_redacts_high_confidence_secrets(tmp_path):
         'API_KEY = "supersecretvalue123"\n'
         '{"DB_PASSWORD": "example-only-value"}\n'
         r'{"DB_PASSWORD":"abc\"escaped-quote-example"}' '\n'
+        r"DB_PASSWORD='literal-backslash-example\'" '\n'
         "-----BEGIN RSA PRIVATE KEY-----\nMIIEow==\n-----END RSA PRIVATE KEY-----\n"
     )
     body = save_degraded_response(tmp_path, "demo-abc1234", secrets).read_text()
     for leaked in ("AKIAIOSFODNN7EXAMPLE", "ghp_abcdefghij", "sk-ant-api03",
-                   "supersecretvalue123", "example-only-value", "escaped-quote-example", "MIIEow=="):
+                   "supersecretvalue123", "example-only-value", "escaped-quote-example",
+                   "literal-backslash-example", "MIIEow=="):
         assert leaked not in body, f"{leaked} survived redaction"
     assert "REDACTED" in body
 

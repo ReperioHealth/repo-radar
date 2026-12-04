@@ -1978,7 +1978,7 @@ def test_rough_plan_mismatch_keeps_checkpoint_if_replacement_is_refused(monkeypa
     assert not fake.sends and checkpoint.read_bytes() == saved
 
 
-def test_rough_packing_probe_does_not_strand_saved_chunks(monkeypatch, tmp_path):
+def test_a_rough_packing_probe_does_not_hold_the_daily_update(monkeypatch, tmp_path):
     from repo_radar import llm, spending as sp
     from repo_radar.preflight import PreflightResult, ROUGH_COUNT_REASON
 
@@ -1992,7 +1992,6 @@ def test_rough_packing_probe_does_not_strand_saved_chunks(monkeypatch, tmp_path)
                                     now=NOW).status == 'failed'
     checkpoint = pristine / im.STATE_DIR_NAME / 'app-abc1234.full-build'
     saved = checkpoint.read_bytes()
-    baseline = im.load_document(pristine, 'app-abc1234').sha256
 
     class RoughProbeCounts(FileCounts):
         def count_request(self, request, timeout=None):
@@ -2001,20 +2000,16 @@ def test_rough_packing_probe_does_not_strand_saved_chunks(monkeypatch, tmp_path)
             return super().count_request(request, timeout)
 
     spending = sp.Spending('stable', store=sp.Store(tmp_path / 'spending'), policy=lambda: (True, 5.0))
-    refused = im.update_repository(pristine, repo.path, 'app-abc1234', REPO_CONFIG, GEMINI, RoughProbeCounts(30_000),
+    outcome = im.update_repository(pristine, repo.path, 'app-abc1234', REPO_CONFIG, GEMINI, RoughProbeCounts(30_000),
                                    now=NOW, spending=spending)
-    assert (refused.status, refused.strategy) == ('skipped', 'full'), refused
-    assert 'Weekly spending limit' in refused.reason and 'rough_counts' not in refused.usage
-    assert not daily_fake.sends and checkpoint.read_bytes() == saved
-    assert im.load_document(pristine, 'app-abc1234').sha256 == baseline
-
-    fake = GeminiFake(monkeypatch, lambda _stage, prompt: FULL_REPLY if 'Please synthesize' in prompt else 'new chunk')
-    assert full_build(pristine, repo, counts).status == 'published'
-    second, third, synthesis = [prompt for _stage, prompt, _body in fake.sends]
-    assert '(chunk 2/3)' in second and '(chunk 3/3)' in third and 'paid chunk analysis' in synthesis
+    assert (outcome.status, outcome.strategy) == ('published', 'incremental'), outcome
+    waiting = metadata.read_attempt_state(pristine, 'app-abc1234')[im.REBUILD_WAITING]
+    assert waiting.startswith('Weekly spending limit') and 'rough_counts' not in outcome.usage['refused_rebuild']
+    assert not daily_fake.stage('full') and len(daily_fake.stage('edit')) == 1
+    assert checkpoint.read_bytes() == saved
 
 
-def test_transient_checkpoint_read_error_preserves_saved_chunks(monkeypatch, tmp_path):
+def test_fresh_rebuild_checkpoints_progress_after_a_transient_read_error(monkeypatch, tmp_path):
     repo, _base, pristine = setup_pristine(monkeypatch, tmp_path)
     counts = FileCounts(30_000)
     cut_off = gemini_text('partial analysis', finish='MAX_TOKENS')
@@ -2033,15 +2028,22 @@ def test_transient_checkpoint_read_error_preserves_saved_chunks(monkeypatch, tmp
             return read_text(path, *args, **kwargs)
 
         transient.setattr(type(checkpoint), 'read_text', read)
-        fake = GeminiFake(transient, lambda _stage, prompt: cut_off if '(chunk 2/3)' in prompt else 'fresh chunk analysis')
+
+        def reply(_stage, prompt):
+            if '(chunk 1/3)' in prompt:
+                assert checkpoint.read_bytes() == saved
+            return cut_off if '(chunk 3/3)' in prompt else 'fresh chunk analysis'
+
+        fake = GeminiFake(transient, reply)
         assert full_build(pristine, repo, counts).status == 'failed'
         assert '(chunk 1/3)' in fake.sends[0][1]
-        assert checkpoint.read_bytes() == saved
+        analyses = json.loads(checkpoint.read_text())['analyses']
+        assert [chunk['text'] for chunk in analyses] == ['fresh chunk analysis'] * 2
 
     fake = GeminiFake(monkeypatch, lambda _stage, prompt: FULL_REPLY if 'Please synthesize' in prompt else 'new chunk')
     assert full_build(pristine, repo, counts).status == 'published'
-    second, third, synthesis = [prompt for _stage, prompt, _body in fake.sends]
-    assert '(chunk 2/3)' in second and '(chunk 3/3)' in third and 'old chunk analysis' in synthesis
+    third, synthesis = [prompt for _stage, prompt, _body in fake.sends]
+    assert '(chunk 3/3)' in third and synthesis.count('fresh chunk analysis') == 2
 
 
 @pytest.mark.parametrize('kind', ['directory', 'unreadable'])

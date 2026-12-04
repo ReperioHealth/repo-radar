@@ -692,11 +692,9 @@ REQUEST_SECONDS = 10 * 60   # one full-build request; a full build has no attemp
 # omitted: (path, reason) for files withheld by the safety policy (credential, binary, symlink...);
 # outside_selection: for full builds, how many tracked files the collector's rules leave out;
 # exclusions: the effective credential exclusions every content read used, published with the document;
-# test_files: for full builds, how many test files were counted and not collected;
-# preserve_checkpoint: a temporary read error left saved work that this build could not validate.
-Candidate = namedtuple('Candidate',
-                       'analysis fields coverage_note omitted outside_selection exclusions test_files preserve_checkpoint',
-                       defaults=(None, None, None, False))
+# test_files: for full builds, how many test files were counted and not collected.
+Candidate = namedtuple('Candidate', 'analysis fields coverage_note omitted outside_selection exclusions test_files',
+                       defaults=(None, None, None))
 
 
 class StaleUpdate(Exception):
@@ -874,15 +872,15 @@ def run_full(repo_path, full_name, target, model, session, budget, baseline=None
             checkpoint = None   # a checkpoint we could not remove must not block the new build's writes
 
     budget.extra['pipeline_version'] = PIPELINE_VERSION
-    preserve_checkpoint = False
+    replace_after_admission = False
     try:
         saved = _read_full_checkpoint(checkpoint, model)
     except OSError as e:
         log(f"Could not read the full rebuild checkpoint ({type(e).__name__}); building without it")
-        preserve_checkpoint = True
-        checkpoint = saved = None
+        saved = None   # the first fresh chunk can replace the old checkpoint atomically
+    else:
+        replace_after_admission = checkpoint is not None
     candidates = [(target, None)]
-    replace_after_admission = checkpoint is not None
     resume_target = saved[0]['target'] if saved else None
     # A full-only repository would need a whole new rebuild to catch up from an older commit.
     if (resume_target and pin_target is not None
@@ -915,7 +913,7 @@ def run_full(repo_path, full_name, target, model, session, budget, baseline=None
             if fingerprint != saved_fingerprint or len(texts) > len(plan.chunks):
                 # A rough count can change chunk boundaries. Keep the saved work until a replacement is admitted.
                 replace_after_admission = True
-                stop_on_refusal = build.used_rough_count
+                stop_on_refusal = bool(build.rough_counts(plan)[0])
                 continue
             build.analyses = texts
         try:
@@ -924,7 +922,7 @@ def run_full(repo_path, full_name, target, model, session, budget, baseline=None
             if previous is not None and isinstance(refusal, RebuildRefused):
                 replace_after_admission = stop_on_refusal = True
                 continue
-            if previous is not None or stop_on_refusal or preserve_checkpoint:
+            if previous is not None or stop_on_refusal:
                 # Keep the saved work and stop before another strategy can replace the baseline.
                 raise StaleUpdate(str(refusal), warning=True) from None
             raise
@@ -948,8 +946,7 @@ def run_full(repo_path, full_name, target, model, session, budget, baseline=None
         raise StaleUpdate(f"the generated metadata is degraded: {'; '.join(problems) or 'no analysis'}")
     quick = {k: v for k, v in parsed['quick_ref'].items() if k in QUICK_REF_FIELDS}
     fields = {'brief': parsed['brief'], 'quick_reference': quick, 'related_repos': parsed['related_repos']}
-    return Candidate(parsed['analysis'], fields, None, omitted, outside, exclusions, tests,
-                     preserve_checkpoint=preserve_checkpoint)
+    return Candidate(parsed['analysis'], fields, None, omitted, outside, exclusions, tests)
 
 
 # ---- one opted-in repository -------------------------------------------------------------------------
@@ -1410,7 +1407,7 @@ def update_repository(pristine_dir, repo_path, cache_name, repo_config, model, s
         write_state(pristine_dir, cache_name, attempt)
         write_text_atomic(document_path(pristine_dir, cache_name), text)   # the commit point
         committed = True
-        if decision.strategy == 'full' and not candidate.preserve_checkpoint:
+        if decision.strategy == 'full':
             _remove_full_checkpoint(checkpoint, log)
         _link(pristine_dir, full_name, cache_name)
         published = load_document(pristine_dir, cache_name)   # compared and hashed as readers see it
