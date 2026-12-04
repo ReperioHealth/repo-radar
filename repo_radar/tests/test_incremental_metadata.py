@@ -1734,6 +1734,13 @@ def full_build(pristine, repo, session, model=GEMINI, **kw):
                                 **kw)
 
 
+def unchanged_daily_reply(pristine, stage):
+    if stage == 'map':
+        return {'changes': [], 'questions': None, 'new_sections': None, 'no_summary_change_reason': 'no effect'}
+    assert stage == 'edit', stage
+    return {'base_document_sha256': im.load_document(pristine, 'app-abc1234').sha256, 'sections': []}
+
+
 @pytest.mark.parametrize('retry', ['succeeds', 'drops', 'stopped'])
 def test_full_build_cancels_a_hanging_http_request_before_retrying(monkeypatch, tmp_path, retry):
     from repo_radar import spending as sp
@@ -1820,7 +1827,7 @@ def test_full_build_resumes_missing_chunks_from_the_original_commit(monkeypatch,
     assert checkpoint.stat().st_mode & 0o777 == 0o600 and checkpoint.parent.stat().st_mode & 0o777 == 0o700
 
     repo.write('src/m9.py', 'marker = "new HEAD content"\n')
-    repo.commit()
+    head = repo.commit()
     repo.write('src/m9.py', 'marker = "uncommitted content"\n')
     fake = GeminiFake(monkeypatch, lambda _stage, prompt:
                       FULL_REPLY if 'Please synthesize' in prompt else 'analysis from resumed chunk')
@@ -1829,10 +1836,15 @@ def test_full_build_resumes_missing_chunks_from_the_original_commit(monkeypatch,
             S._record_incremental_git_failure(_sync_args(), FULL, 'app-abc1234', step, None)
             assert metadata.read_attempt_state(pristine, 'app-abc1234')['target_commit'] == target
     elif blocker == 'weekly-cap':
+        fake = GeminiFake(monkeypatch, lambda stage, _prompt: unchanged_daily_reply(pristine, stage))
         spending = sp.Spending('stable', store=sp.Store(tmp_path / 'spending'), policy=lambda: (True, 15.0))
         refused = attempt(spending=spending)
-        assert refused.status == 'skipped' and 'Weekly spending limit' in refused.reason, refused
-        assert not fake.sends and checkpoint.read_bytes() == saved_bytes
+        assert (refused.status, refused.strategy, refused.target) == ('published', 'incremental', head), refused
+        assert im.load_document(pristine, 'app-abc1234').info['last_commit'] == head
+        state = metadata.read_attempt_state(pristine, 'app-abc1234')
+        assert state['target_commit'] == head and state[im.REBUILD_WAITING].startswith('Weekly spending limit')
+        assert not fake.stage('full') and len(fake.stage('edit')) == 1 and checkpoint.read_bytes() == saved_bytes
+        return
     else:
         # Model text written by the previous redactor still has a valid checksum.
         saved['analyses'][0] = {'text': chunk_text, 'sha256': im._analysis_hash(chunk_text)}
@@ -1846,6 +1858,35 @@ def test_full_build_resumes_missing_chunks_from_the_original_commit(monkeypatch,
     assert 'fixture password value' not in synthesis and 'ordinary = "source snippet"' in synthesis
     assert im.load_document(pristine, 'app-abc1234').info['last_commit'] == target
     assert not checkpoint.exists()
+
+
+def test_full_build_skips_a_checkpoint_older_than_the_published_summary(monkeypatch, tmp_path):
+    repo, pristine, _fake = _weekly_rebuild_due(monkeypatch, tmp_path)
+    repo.write('src/m0.py', 'marker = "old checkpoint content"\n')
+    original = repo.commit()
+    cut_off = gemini_text('partial analysis', finish='MAX_TOKENS')
+    with monkeypatch.context() as first:
+        GeminiFake(first, lambda _stage, prompt: cut_off if '(chunk 2/10)' in prompt else 'old chunk analysis')
+        assert _sync(pristine, repo).status == 'failed'
+    checkpoint = pristine / im.STATE_DIR_NAME / 'app-abc1234.full-build'
+    assert json.loads(checkpoint.read_text())['fingerprint']['target'] == original
+
+    repo.write('src/m0.py', 'marker = "new HEAD content"\n')
+    head = repo.commit()
+    daily = _sync(pristine, repo, full_rebuild_days=0)
+    assert (daily.status, daily.strategy, daily.target) == ('published', 'incremental', head), daily
+    assert checkpoint.exists()
+
+    class HeadCounts(FileCounts):
+        def count_request(self, request, timeout=None):
+            assert 'old checkpoint content' not in json.dumps(request)
+            return super().count_request(request, timeout)
+
+    fake = GeminiFake(monkeypatch, lambda _stage, prompt: FULL_REPLY if 'Please synthesize' in prompt else 'fresh chunk')
+    rebuilt = full_build(pristine, repo, HeadCounts(30_000))
+    assert (rebuilt.status, rebuilt.target) == ('published', head), rebuilt
+    assert len(fake.stage('full')) == 4 and '(chunk 1/3)' in fake.sends[0][1]
+    assert 'old chunk analysis' not in fake.sends[-1][1] and not checkpoint.exists()
 
 
 @pytest.mark.parametrize('reason', ['no metadata document', 'configured model changed'])
@@ -1938,7 +1979,9 @@ def test_full_build_starts_fresh_at_head_when_it_cannot_resume(monkeypatch, tmp_
     repo.write('src/m0.py', 'marker = "fresh HEAD content"\n')
     head = repo.commit()
 
-    def reply(_stage, prompt):
+    def reply(stage, prompt):
+        if stage != 'full':
+            return unchanged_daily_reply(pristine, stage)
         if 'fresh HEAD content' in prompt:
             assert not checkpoint.exists()
         return FULL_REPLY if 'Please synthesize' in prompt or '(chunk ' not in prompt else 'new chunk'
@@ -1946,7 +1989,8 @@ def test_full_build_starts_fresh_at_head_when_it_cannot_resume(monkeypatch, tmp_
     fake = GeminiFake(monkeypatch, reply)
     rebuilt = attempt(allow_incremental=scenario != 'new-rebuild')
     if scenario == 'refused-head':
-        assert rebuilt.status == 'skipped' and not fake.sends and checkpoint.read_bytes() == saved, rebuilt
+        assert (rebuilt.status, rebuilt.strategy, rebuilt.target) == ('published', 'incremental', head), rebuilt
+        assert not fake.stage('full') and len(fake.stage('edit')) == 1 and checkpoint.read_bytes() == saved
         return
     assert (rebuilt.status, rebuilt.target) == ('published', head), rebuilt
     assert len(fake.sends) == (1 if scenario == 'refused-resume' else 11)
@@ -1958,10 +2002,11 @@ def test_rough_plan_mismatch_keeps_checkpoint_if_replacement_is_refused(monkeypa
     import litellm
     from repo_radar import spending as sp
 
-    repo, _base, pristine = setup_pristine(monkeypatch, tmp_path)
+    repo, pristine, fake = _weekly_rebuild_due(monkeypatch, tmp_path)
     cut_off = gemini_text('partial analysis', finish='MAX_TOKENS')
-    GeminiFake(monkeypatch, lambda _stage, prompt: cut_off if '(chunk 2/3)' in prompt else 'paid chunk analysis')
-    assert full_build(pristine, repo, FileCounts(30_000)).status == 'failed'
+    with monkeypatch.context() as first:
+        GeminiFake(first, lambda _stage, prompt: cut_off if '(chunk 2/10)' in prompt else 'paid chunk analysis')
+        assert _sync(pristine, repo).status == 'failed'
     checkpoint = pristine / im.STATE_DIR_NAME / 'app-abc1234.full-build'
     saved = checkpoint.read_bytes()
 
@@ -1969,13 +2014,14 @@ def test_rough_plan_mismatch_keeps_checkpoint_if_replacement_is_refused(monkeypa
         raise RuntimeError('no tokenizer')
 
     monkeypatch.setattr(litellm, 'token_counter', unavailable)
-    fake = GeminiFake(monkeypatch, lambda *_: pytest.fail('replacement was not admitted'))
     spending = sp.Spending('stable', store=sp.Store(tmp_path / 'spending'), policy=lambda: (True, 15.0))
     with PreflightSession() as session:
-        refused = full_build(pristine, repo, session, spending=spending)
-    assert refused.status == 'skipped' and 'Weekly spending limit' in refused.reason, refused
-    assert (refused.usage['rough_counts'], refused.usage['counted_requests']) == (1, 1)
-    assert not fake.sends and checkpoint.read_bytes() == saved
+        refused = im.update_repository(pristine, repo.path, 'app-abc1234', REPO_CONFIG, GEMINI, session,
+                                       now=NOW, spending=spending)
+    assert (refused.status, refused.strategy) == ('published', 'incremental'), refused
+    waiting = refused.usage['refused_rebuild']
+    assert (waiting['rough_counts'], waiting['counted_requests']) == (1, 1)
+    assert not fake.stage('full') and len(fake.stage('edit')) == 1 and checkpoint.read_bytes() == saved
 
 
 def test_a_rough_packing_probe_does_not_hold_the_daily_update(monkeypatch, tmp_path):
@@ -2456,11 +2502,8 @@ def _weekly_rebuild_due(monkeypatch, tmp_path, change=True, chunk=(91_000, 2_000
         repo.commit('one change')
 
     def reply(stage, text):
-        if stage == 'map':
-            return {'changes': [], 'questions': None, 'new_sections': None, 'no_summary_change_reason': 'no effect'}
-        if stage == 'edit':
-            return {'base_document_sha256': im.load_document(pristine, 'app-abc1234').sha256, 'sections': []}
-        assert stage == 'full', stage
+        if stage != 'full':
+            return unchanged_daily_reply(pristine, stage)
         final = 'Please synthesize' in text
         tokens, output = synthesis if final else chunk
         data = gemini_text(FULL_REPLY if final else '## Analysis\nOne file.\n', tokens).json()
