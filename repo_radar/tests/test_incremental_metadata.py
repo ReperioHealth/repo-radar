@@ -5,6 +5,7 @@ client (counts). Sockets are blocked, keys are fake, nothing is paid for.
 """
 import asyncio
 import base64
+import errno
 import json
 import os
 import re
@@ -1975,6 +1976,72 @@ def test_rough_plan_mismatch_keeps_checkpoint_if_replacement_is_refused(monkeypa
     assert refused.status == 'skipped' and 'Weekly spending limit' in refused.reason, refused
     assert (refused.usage['rough_counts'], refused.usage['counted_requests']) == (1, 1)
     assert not fake.sends and checkpoint.read_bytes() == saved
+
+
+def test_rough_packing_probe_does_not_strand_saved_chunks(monkeypatch, tmp_path):
+    from repo_radar import llm, spending as sp
+    from repo_radar.preflight import PreflightResult, ROUGH_COUNT_REASON
+
+    repo, pristine, daily_fake = _weekly_rebuild_due(monkeypatch, tmp_path)
+    monkeypatch.setattr(llm, 'count_tokens_for_budget', lambda *_: llm.BudgetCount(30_000, 30_000, 'litellm', 1.0))
+    counts = FileCounts(30_000)
+    cut_off = gemini_text('partial analysis', finish='MAX_TOKENS')
+    with monkeypatch.context() as first:
+        GeminiFake(first, lambda _stage, prompt: cut_off if '(chunk 2/3)' in prompt else 'paid chunk analysis')
+        assert im.update_repository(pristine, repo.path, 'app-abc1234', REPO_CONFIG, GEMINI, counts,
+                                    now=NOW).status == 'failed'
+    checkpoint = pristine / im.STATE_DIR_NAME / 'app-abc1234.full-build'
+    saved = checkpoint.read_bytes()
+    baseline = im.load_document(pristine, 'app-abc1234').sha256
+
+    class RoughProbeCounts(FileCounts):
+        def count_request(self, request, timeout=None):
+            if '(chunk 1/3)' in json.dumps(request):
+                return PreflightResult(240_000, False, ROUGH_COUNT_REASON)
+            return super().count_request(request, timeout)
+
+    spending = sp.Spending('stable', store=sp.Store(tmp_path / 'spending'), policy=lambda: (True, 5.0))
+    refused = im.update_repository(pristine, repo.path, 'app-abc1234', REPO_CONFIG, GEMINI, RoughProbeCounts(30_000),
+                                   now=NOW, spending=spending)
+    assert (refused.status, refused.strategy) == ('skipped', 'full'), refused
+    assert 'Weekly spending limit' in refused.reason and 'rough_counts' not in refused.usage
+    assert not daily_fake.sends and checkpoint.read_bytes() == saved
+    assert im.load_document(pristine, 'app-abc1234').sha256 == baseline
+
+    fake = GeminiFake(monkeypatch, lambda _stage, prompt: FULL_REPLY if 'Please synthesize' in prompt else 'new chunk')
+    assert full_build(pristine, repo, counts).status == 'published'
+    second, third, synthesis = [prompt for _stage, prompt, _body in fake.sends]
+    assert '(chunk 2/3)' in second and '(chunk 3/3)' in third and 'paid chunk analysis' in synthesis
+
+
+def test_transient_checkpoint_read_error_preserves_saved_chunks(monkeypatch, tmp_path):
+    repo, _base, pristine = setup_pristine(monkeypatch, tmp_path)
+    counts = FileCounts(30_000)
+    cut_off = gemini_text('partial analysis', finish='MAX_TOKENS')
+    GeminiFake(monkeypatch, lambda _stage, prompt: cut_off if '(chunk 2/3)' in prompt else 'old chunk analysis')
+    assert full_build(pristine, repo, counts).status == 'failed'
+    checkpoint = pristine / im.STATE_DIR_NAME / 'app-abc1234.full-build'
+    saved = checkpoint.read_bytes()
+
+    with monkeypatch.context() as transient:
+        read_text = type(checkpoint).read_text
+
+        def read(path, *args, **kwargs):
+            if path == checkpoint:
+                transient.setattr(type(checkpoint), 'read_text', read_text)
+                raise OSError(errno.EIO, 'temporary checkpoint read error')
+            return read_text(path, *args, **kwargs)
+
+        transient.setattr(type(checkpoint), 'read_text', read)
+        fake = GeminiFake(transient, lambda _stage, prompt: cut_off if '(chunk 2/3)' in prompt else 'fresh chunk analysis')
+        assert full_build(pristine, repo, counts).status == 'failed'
+        assert '(chunk 1/3)' in fake.sends[0][1]
+        assert checkpoint.read_bytes() == saved
+
+    fake = GeminiFake(monkeypatch, lambda _stage, prompt: FULL_REPLY if 'Please synthesize' in prompt else 'new chunk')
+    assert full_build(pristine, repo, counts).status == 'published'
+    second, third, synthesis = [prompt for _stage, prompt, _body in fake.sends]
+    assert '(chunk 2/3)' in second and '(chunk 3/3)' in third and 'old chunk analysis' in synthesis
 
 
 @pytest.mark.parametrize('kind', ['directory', 'unreadable'])

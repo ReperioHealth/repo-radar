@@ -183,6 +183,14 @@ DEGRADED_DIR_NAME = '.degraded-responses'
 MAX_DEGRADED_BYTES = 256 * 1024
 MAX_DEGRADED_FILES = 20
 
+
+def _redact_credential(match):
+    value = match[2]
+    if value[0] in "\"'":
+        value = value[1:-1]
+    return match[1] + '[REDACTED]' if len(value) >= 8 else match[0]
+
+
 _REDACTIONS = (
     (re.compile(r'-----BEGIN[^-]{0,40}PRIVATE KEY-----.*?-----END[^-]{0,40}PRIVATE KEY-----',
                 re.S), '[REDACTED private key]'),
@@ -192,7 +200,9 @@ _REDACTIONS = (
     (re.compile(r'\bxox[abposr]-[A-Za-z0-9-]{10,}\b'), '[REDACTED slack token]'),
     (re.compile(r'\b(?:Bearer|Basic)\s+[A-Za-z0-9._\-+/=]{20,}'), '[REDACTED authorization]'),
     (re.compile(r'(?i)\b((?:[a-z0-9]+[_-]+)*(?:api[_-]?key|secret|password|passwd|token|access[_-]?key)'
-                r'["\']?[ \t]*[:=][ \t]*)(?:"[^"\r\n]{8,}"|\'[^\'\r\n]{8,}\'|[^\s"\'<>,;]{8,})'), r'\1[REDACTED]'),
+                r'["\']?[ \t]*[:=][ \t]*)'
+                r'("(?:\\[^\r\n]|[^"\\\r\n])*"|\'(?:\\[^\r\n]|[^\'\\\r\n])*\'|[^\s"\'<>,;]{8,})'),
+     _redact_credential),
 )
 
 

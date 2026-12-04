@@ -1062,6 +1062,7 @@ class FullBuild:
         self._raw = {}               # each started request's unpadded counted input, by id (cost_ratio)
         self.analyses = []           # a validated prefix of completed chunks, in plan order
         self.save_analyses = None
+        self.used_rough_count = False
 
     # ---- requests --------------------------------------------------------------------------------
 
@@ -1071,10 +1072,12 @@ class FullBuild:
         conversation.add_user(prompt)
         request = conversation.request(requested, low_effort=True)
         try:
-            return self.executor.prepare(stage, item_id, request, llm.output_budget(self.model, requested),
+            item = self.executor.prepare(stage, item_id, request, llm.output_budget(self.model, requested),
                                          im.REQUEST_SECONDS, FULL_INPUT_TARGET)
         except im.StaleUpdate as e:
             raise im.StaleUpdate(f"full {stage}: {e.reason}", warning=e.warning and self.executor.unpaid()) from None
+        self.used_rough_count |= item.rough  # discarded packing probes can still affect the plan
+        return item
 
     def _start(self, item, chunk=None, chunks=None):
         """Record the request about to go out, before it is reserved or sent."""
