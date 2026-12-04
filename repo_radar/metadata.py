@@ -184,11 +184,10 @@ MAX_DEGRADED_BYTES = 256 * 1024
 MAX_DEGRADED_FILES = 20
 
 
-def _redact_credential(match):
-    value = match[2]
-    if value[0] in "\"'":
-        value = value[1:-1]
-    return match[1] + '[REDACTED]' if len(value) >= 8 else match[0]
+_CREDENTIAL_KEY = (r'(?i)\b((?:[a-z0-9]+[_-]+)*(?:api[_-]?key|secret|password|passwd|token|access[_-]?key)'
+                   r'["\']?[ \t]*[:=][ \t]*)')
+_DOUBLE_QUOTED_CREDENTIAL = re.compile(_CREDENTIAL_KEY + r'("(?:\\[^\r\n]|[^"\\\r\n])*")')
+_LEGACY_CREDENTIAL = re.compile(_CREDENTIAL_KEY + r'("[^"\r\n]{8,}"|\'[^\'\r\n]{8,}\'|[^\s"\'<>,;]{8,})')
 
 
 _REDACTIONS = (
@@ -199,10 +198,6 @@ _REDACTIONS = (
     (re.compile(r'\bsk-(?:ant-)?[A-Za-z0-9_\-]{20,}\b'), '[REDACTED api key]'),
     (re.compile(r'\bxox[abposr]-[A-Za-z0-9-]{10,}\b'), '[REDACTED slack token]'),
     (re.compile(r'\b(?:Bearer|Basic)\s+[A-Za-z0-9._\-+/=]{20,}'), '[REDACTED authorization]'),
-    (re.compile(r'(?i)\b((?:[a-z0-9]+[_-]+)*(?:api[_-]?key|secret|password|passwd|token|access[_-]?key)'
-                r'["\']?[ \t]*[:=][ \t]*)'
-                r'("(?:\\[^\r\n]|[^"\\\r\n])*"|\'[^\'\r\n]{8,}\'|[^\s"\'<>,;]{8,})'),
-     _redact_credential),
 )
 
 
@@ -211,7 +206,17 @@ def redact_secrets(text):
     depth alongside owner-only permissions, not a substitute for them."""
     for pattern, replacement in _REDACTIONS:
         text = pattern.sub(replacement, text)
-    return text
+
+    # Scan the same text twice so overlapping matches cover both credential values.
+    spans = [match.span(2) for match in _DOUBLE_QUOTED_CREDENTIAL.finditer(text) if len(match[2]) - 2 >= 8]
+    spans.extend(match.span(2) for match in _LEGACY_CREDENTIAL.finditer(text))
+    parts, end = [], 0
+    for start, stop in sorted(spans):
+        if start >= end:
+            parts.extend((text[end:start], '[REDACTED]'))
+        end = max(end, stop)
+    parts.append(text[end:])
+    return ''.join(parts)
 
 
 def save_degraded_response(pristine_dir, cache_name, response_text):
