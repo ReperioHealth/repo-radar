@@ -1953,16 +1953,56 @@ def test_full_build_starts_fresh_at_head_when_it_cannot_resume(monkeypatch, tmp_
     assert 'expired chunk analysis' not in fake.sends[-1][1]
 
 
-def test_unremovable_checkpoint_does_not_fail_a_sync(monkeypatch, tmp_path):
+def test_rough_plan_mismatch_keeps_checkpoint_if_replacement_is_refused(monkeypatch, tmp_path):
+    import litellm
+    from repo_radar import spending as sp
+
+    repo, _base, pristine = setup_pristine(monkeypatch, tmp_path)
+    cut_off = gemini_text('partial analysis', finish='MAX_TOKENS')
+    GeminiFake(monkeypatch, lambda _stage, prompt: cut_off if '(chunk 2/3)' in prompt else 'paid chunk analysis')
+    assert full_build(pristine, repo, FileCounts(30_000)).status == 'failed'
+    checkpoint = pristine / im.STATE_DIR_NAME / 'app-abc1234.full-build'
+    saved = checkpoint.read_bytes()
+
+    def unavailable(**kw):
+        raise RuntimeError('no tokenizer')
+
+    monkeypatch.setattr(litellm, 'token_counter', unavailable)
+    fake = GeminiFake(monkeypatch, lambda *_: pytest.fail('replacement was not admitted'))
+    spending = sp.Spending('stable', store=sp.Store(tmp_path / 'spending'), policy=lambda: (True, 15.0))
+    with PreflightSession() as session:
+        refused = full_build(pristine, repo, session, spending=spending)
+    assert refused.status == 'skipped' and 'Weekly spending limit' in refused.reason, refused
+    assert (refused.usage['rough_counts'], refused.usage['counted_requests']) == (1, 1)
+    assert not fake.sends and checkpoint.read_bytes() == saved
+
+
+@pytest.mark.parametrize('kind', ['directory', 'unreadable'])
+def test_bad_checkpoint_does_not_fail_a_sync(monkeypatch, tmp_path, kind):
     repo, _base, pristine = setup_pristine(monkeypatch, tmp_path)
     checkpoint = pristine / im.STATE_DIR_NAME / 'app-abc1234.full-build'
-    checkpoint.mkdir(parents=True)
+    checkpoint.parent.mkdir()
+    if kind == 'directory':
+        checkpoint.mkdir()
+    else:
+        checkpoint.write_text('{}')
+        read_text = type(checkpoint).read_text
+
+        def read(path, *args, **kwargs):
+            if path == checkpoint:
+                raise PermissionError('checkpoint is unreadable')
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(type(checkpoint), 'read_text', read)
     counts = FileCounts(30_000)
     assert im.update_repository(pristine, repo.path, 'app-abc1234', REPO_CONFIG, GEMINI, counts, now=NOW).status == 'none'
     GeminiFake(monkeypatch, lambda _stage, prompt: FULL_REPLY if 'Please synthesize' in prompt else 'chunk analysis')
     log = []
     assert full_build(pristine, repo, counts, log=log.append).status == 'published'
-    assert any(line.startswith('Could not remove the full rebuild checkpoint (') for line in log)
+    if kind == 'directory':
+        assert any(line.startswith('Could not remove the full rebuild checkpoint (') for line in log)
+    else:
+        assert not checkpoint.exists()
 
 
 def test_a_truncated_full_synthesis_is_rejected_with_low_thinking_and_says_where(monkeypatch, tmp_path):

@@ -192,7 +192,7 @@ _REDACTIONS = (
     (re.compile(r'\bxox[abposr]-[A-Za-z0-9-]{10,}\b'), '[REDACTED slack token]'),
     (re.compile(r'\b(?:Bearer|Basic)\s+[A-Za-z0-9._\-+/=]{20,}'), '[REDACTED authorization]'),
     (re.compile(r'(?i)\b((?:[a-z0-9]+[_-]+)*(?:api[_-]?key|secret|password|passwd|token|access[_-]?key)'
-                r'[ \t]*[:=][ \t]*)(?:"[^"\r\n]{8,}"|\'[^\'\r\n]{8,}\'|[^\s"\'<>,;]{8,})'), r'\1[REDACTED]'),
+                r'["\']?[ \t]*[:=][ \t]*)(?:"[^"\r\n]{8,}"|\'[^\'\r\n]{8,}\'|[^\s"\'<>,;]{8,})'), r'\1[REDACTED]'),
 )
 
 
