@@ -186,11 +186,12 @@ def _analysis_hash(text):
 
 
 def _read_full_checkpoint(path, model):
+    """Read validated saved work, returning None for a missing or unusable checkpoint."""
     if path is None:
         return None
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+    except (FileNotFoundError, IsADirectoryError, PermissionError, ValueError):
         return None
     if not isinstance(data, dict):
         return None
@@ -871,31 +872,37 @@ def run_full(repo_path, full_name, target, model, session, budget, baseline=None
             checkpoint = None   # a checkpoint we could not remove must not block the new build's writes
 
     budget.extra['pipeline_version'] = PIPELINE_VERSION
-    saved = _read_full_checkpoint(checkpoint, model)
+    replace_after_admission = False
+    try:
+        saved = _read_full_checkpoint(checkpoint, model)
+    except OSError as e:
+        log(f"Could not read the full rebuild checkpoint ({type(e).__name__}); building without it")
+        saved = None   # the first fresh chunk can replace the old checkpoint atomically
+    else:
+        replace_after_admission = checkpoint is not None
     candidates = [(target, None)]
     resume_target = saved[0]['target'] if saved else None
-    # A full-only repository would need a whole new rebuild to catch up from an older commit.
+    # Resuming cannot move the summary behind its published commit. Full-only repositories also need HEAD.
     if (resume_target and pin_target is not None
             and (resume_target == target
-                 or not estimate_allowance and snap.is_ancestor(repo_path, resume_target, target))):
+                 or not estimate_allowance and snap.is_ancestor(repo_path, resume_target, target))
+            and (baseline is None or snap.is_ancestor(repo_path, baseline, resume_target))):
         candidates.insert(0, (resume_target, saved))
-    else:
-        discard()
-    replace_after_admission = stop_on_refusal = False
+        replace_after_admission = False
     for commit, previous in candidates:
-        if pin_target is not None and not stop_on_refusal:
+        if pin_target is not None:
             pin_target(commit)
         try:
             prepared = prepare(commit)
         except snap.GitError:
             if previous is None:
                 raise
-            discard()
+            replace_after_admission = True
             continue
         if prepared is None:
             if previous is None:
                 raise StaleUpdate("no analyzable source")
-            discard()
+            replace_after_admission = True
             continue
         build, plan, exclusions, omitted, outside, tests = prepared
         fingerprint = None
@@ -906,24 +913,18 @@ def run_full(repo_path, full_name, target, model, session, budget, baseline=None
             if fingerprint != saved_fingerprint or len(texts) > len(plan.chunks):
                 # A rough count can change chunk boundaries. Keep the saved work until a replacement is admitted.
                 replace_after_admission = True
-                stop_on_refusal = bool(build.rough_counts(plan)[0])
                 continue
             build.analyses = texts
         try:
             admit(build, plan)
-        except (RebuildRefused, WeeklyCapRefused) as refusal:
-            if previous is not None and isinstance(refusal, RebuildRefused):
-                replace_after_admission = stop_on_refusal = True
-                continue
-            if previous is not None or stop_on_refusal:
-                # Keep the saved work and stop before another strategy can replace the baseline.
-                raise StaleUpdate(str(refusal), warning=True) from None
-            raise
+        except RebuildRefused:
+            if previous is None:
+                raise
+            replace_after_admission = True
+            continue
         break
     if replace_after_admission:
         discard()
-        if stop_on_refusal:
-            pin_target(commit)
     if checkpoint is not None and fingerprint is not None:
         build.save_analyses = lambda texts: _write_full_checkpoint(checkpoint, fingerprint, texts)
     resumed = bool(build.analyses)
@@ -1306,6 +1307,7 @@ def update_repository(pristine_dir, repo_path, cache_name, repo_config, model, s
                                                                 budget, log=log, deadline=deadline)
         else:
             candidate, full_budget = None, budget
+            head_target = target
 
             def pin_target(commit):
                 nonlocal target, decision
@@ -1337,6 +1339,7 @@ def update_repository(pristine_dir, repo_path, cache_name, repo_config, model, s
                 budget.close_spending()
                 # A new attempt in the same sync, with its own time: what decide chooses without the rules that only
                 # ask for a rebuild. Policy changes and unusable documents still need one: nothing runs in its place.
+                pin_target(head_target)
                 deadline = snap.Deadline(ATTEMPT_SECONDS, clock or time.monotonic)
                 daily = decide(repo_path, full_name, doc, state, model, target, now, deadline=deadline,
                                rebuild_rules=False)

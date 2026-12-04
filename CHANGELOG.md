@@ -7,6 +7,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 ## [Unreleased]
 
 ### Fixed
+- When a full rebuild is refused, eligible daily updates run at HEAD and keep saved chunks. Rebuilds resume only at or after the published commit and save new progress after temporary checkpoint read errors.
 - Full summary rebuilds retry timed-out or dropped requests once and reuse completed chunks after an interruption.
 - Repository summaries leave out files in `e2e/` and `e2e-tests/` folders.
 - Daily summary updates shorten the model's coverage note to make room for the app's full warnings.
