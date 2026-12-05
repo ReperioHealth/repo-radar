@@ -191,55 +191,9 @@ _REDACTIONS = (
     (re.compile(r'\bsk-(?:ant-)?[A-Za-z0-9_\-]{20,}\b'), '[REDACTED api key]'),
     (re.compile(r'\bxox[abposr]-[A-Za-z0-9-]{10,}\b'), '[REDACTED slack token]'),
     (re.compile(r'\b(?:Bearer|Basic)\s+[A-Za-z0-9._\-+/=]{20,}'), '[REDACTED authorization]'),
+    (re.compile(r'(?i)\b((?:[a-z0-9]+[_-]+)*(?:api[_-]?key|secret|password|passwd|token|access[_-]?key)'
+                r'["\']?[ \t]*[:=][ \t]*)(?:"[^"\r\n]{8,}"|\'[^\'\r\n]{8,}\'|[^\s"\'<>,;]{8,})'), r'\1[REDACTED]'),
 )
-
-_CREDENTIAL_NAME = r'(?:[a-z0-9]+[_-]+)*(?:api[_-]?key|secret|password|passwd|token|access[_-]?key)'
-_CREDENTIAL_REDACTION = re.compile(
-    rf'(?i)\b({_CREDENTIAL_NAME}["\']?[ \t]*[:=][ \t]*)'
-    r'(?:"[^"\r\n]{8,}"|\'[^\'\r\n]{8,}\'|[^\s"\'<>,;]{8,})')
-_QUOTED_START = re.compile(
-    rf'(?i)(?:(?P<json>(?<![^{{, \t])"{_CREDENTIAL_NAME}"[ \t]*:[ \t]*)'
-    rf'|(?P<assignment>(?<![^ \t;]){_CREDENTIAL_NAME}[ \t]*=[ \t]*))"|["\']')
-_JSON_VALUE_END = re.compile(r'[ \t]*(?:[,}]|$)')
-_ASSIGNMENT_VALUE_END = re.compile(r'[ \t;|&)<>]|$')
-_ASSIGNMENT_PREFIX = re.compile(r'(?<![^ \t;])[\w-]+[ \t]*=[ \t]*$')
-
-
-def _escaped_credential_spans(text):
-    """Walk quoted strings in order so a credential-looking substring can't start a new value."""
-    for match in re.finditer(r'[^\r\n]+', text):
-        line = match[0]
-        if r'\"' not in line:
-            continue
-        cursor = 0
-        while opening := _QUOTED_START.search(line, cursor):
-            cursor = opening.end()
-            quote = line[cursor - 1]
-            escaped_quote = False
-            while cursor < len(line):
-                char = line[cursor]
-                cursor += 1
-                if char == quote:
-                    break
-                if char == '\\' and cursor < len(line):
-                    escaped_quote |= line[cursor] == quote
-                    cursor += 1
-            else:
-                break
-            if not escaped_quote:
-                continue
-            if opening['json']:
-                if not _JSON_VALUE_END.match(line, cursor):
-                    continue
-            elif opening['assignment']:
-                if not _ASSIGNMENT_VALUE_END.match(line, cursor):
-                    continue
-                # An apparent closing quote may be the start of the next assignment.
-                if cursor < len(line) and _ASSIGNMENT_PREFIX.search(line, opening.end(), cursor - 1):
-                    continue
-            else:
-                continue
-            yield match.start() + opening.end() - 1, match.start() + cursor
 
 
 def redact_secrets(text):
@@ -247,17 +201,7 @@ def redact_secrets(text):
     depth alongside owner-only permissions, not a substitute for them."""
     for pattern, replacement in _REDACTIONS:
         text = pattern.sub(replacement, text)
-
-    # Keep every legacy value span and add only complete escaped values on the same input.
-    spans = [(match.end(1), match.end()) for match in _CREDENTIAL_REDACTION.finditer(text)]
-    spans.extend(_escaped_credential_spans(text))
-    parts, end = [], 0
-    for start, stop in sorted(spans):
-        if start >= end:
-            parts.extend((text[end:start], '[REDACTED]'))
-        end = max(end, stop)
-    parts.append(text[end:])
-    return ''.join(parts)
+    return text
 
 
 def save_degraded_response(pristine_dir, cache_name, response_text):
