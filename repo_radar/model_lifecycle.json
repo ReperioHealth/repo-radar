@@ -356,7 +356,7 @@
   },
   {
     "id": "gpt-5",
-    "status": "active",
+    "status": "retired",
     "shutdown_date": "2026-12-11",
     "source_url": "https://developers.openai.com/api/docs/deprecations"
   },
@@ -368,13 +368,13 @@
   },
   {
     "id": "gpt-5-mini",
-    "status": "active",
+    "status": "retired",
     "shutdown_date": "2026-12-11",
     "source_url": "https://developers.openai.com/api/docs/deprecations"
   },
   {
     "id": "gpt-5-nano",
-    "status": "active",
+    "status": "retired",
     "shutdown_date": "2026-12-11",
     "source_url": "https://developers.openai.com/api/docs/deprecations"
   },
@@ -536,7 +536,7 @@
   },
   {
     "id": "o3",
-    "status": "active",
+    "status": "retired",
     "shutdown_date": "2026-12-11",
     "source_url": "https://developers.openai.com/api/docs/deprecations"
   },
@@ -548,7 +548,7 @@
   },
   {
     "id": "o3-pro",
-    "status": "active",
+    "status": "retired",
     "shutdown_date": "2026-12-11",
     "source_url": "https://developers.openai.com/api/docs/deprecations"
   },
