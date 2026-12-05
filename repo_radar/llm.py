@@ -1,5 +1,6 @@
 """LLM integration: model configuration, request building, token counting and the one sender."""
 
+import asyncio
 import math
 import os
 import re
@@ -369,21 +370,92 @@ class Conversation:
         return req
 
 
-def call_model_turn(request, timeout):
+async def _send_with_deadline(send, timeout, check_dispatch, **params):
+    import litellm
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from repo_radar.spending import SpendingStopped
+
+    class SingleSendClient(AsyncHTTPHandler):
+        async def single_connection_post_request(self, *args, **kwargs):
+            # LiteLLM calls this inside its connection-error handler to resend.
+            # Let the budget owner settle the original send and decide on a retry.
+            raise
+
+    stopped = None
+
+    async def before_request(_request):
+        nonlocal stopped
+        try:
+            check_dispatch()
+        except SpendingStopped as error:
+            stopped = error
+            raise
+
+    hooks = {'request': [before_request]} if check_dispatch is not None else None
+    client = SingleSendClient(timeout=timeout, event_hooks=hooks)
+    try:
+        sender_client = client
+        if send is litellm.acompletion and params['custom_llm_provider'] == 'openai':
+            from litellm.secret_managers.main import get_secret, get_secret_bool
+            from openai import AsyncOpenAI
+
+            if not get_secret_bool("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER"):
+                # Chat Completions uses the OpenAI SDK rather than LiteLLM's HTTP wrapper.
+                sender_client = AsyncOpenAI(
+                    api_key=litellm.api_key or litellm.openai_key or get_secret("OPENAI_API_KEY"),
+                    base_url=litellm.api_base or get_secret("OPENAI_BASE_URL") or get_secret("OPENAI_API_BASE"),
+                    organization=litellm.organization or get_secret("OPENAI_ORGANIZATION"),
+                    http_client=client.client, timeout=timeout, max_retries=0)
+        task = asyncio.create_task(send(client=sender_client, timeout=timeout, **params))
+        try:
+            return await asyncio.wait_for(task, timeout)
+        except Exception as error:
+            if stopped is not None:
+                # LiteLLM and the OpenAI SDK can wrap an exception from an HTTPX hook.
+                raise SpendingStopped(str(stopped)) from None
+            if isinstance(error, asyncio.TimeoutError) and task.cancelled():
+                raise TimeoutError(f"request exceeded its {timeout:g}-second deadline") from None
+            raise
+    finally:
+        await client.close()
+
+
+def retryable_transport_failure(error):
+    from httpx import NetworkError, RemoteProtocolError, TimeoutException
+    from litellm import APIConnectionError, Timeout
+
+    while error is not None:
+        if isinstance(error, (TimeoutError, asyncio.TimeoutError, ConnectionError, Timeout, NetworkError, RemoteProtocolError,
+                              TimeoutException)):
+            return True
+        cause = error.__cause__ or error.__context__
+        if cause is None:
+            return isinstance(error, APIConnectionError)
+        error = cause
+    return False
+
+
+def call_model_turn(request, timeout, *, wall_clock=False, run_async=None, check_dispatch=None):
     """Send one canonical request (Conversation.request()) and classify the reply.
 
     Returns TurnResult(status, text, tool_calls, usage, cost, reply_items). status is 'tool_calls'
     (valid intermediate work), 'complete', or 'incomplete' / 'refused' / 'empty', which are never
     publishable. usage is TurnUsage or None; cost is the provider-reported cost or None when it
-    wasn't reported, never a guessed zero. Exceptions propagate; nothing is retried.
+    wasn't reported, never a guessed zero. Exceptions propagate. Full builds use an owned async client
+    so deadline expiry cancels the HTTP operation and closes it before returning.
     """
     import litellm
 
     model = request["model"]
     provider = provider_for_model(model)
     params = {k: v for k, v in request.items() if k != "endpoint"}
+    run_async = run_async or asyncio.run
     if request["endpoint"] == "responses":
-        response = litellm.responses(custom_llm_provider=provider, timeout=timeout, max_retries=0, **params)
+        if wall_clock:
+            response = run_async(_send_with_deadline(litellm.aresponses, timeout, check_dispatch, custom_llm_provider=provider,
+                                                     num_retries=0, max_retries=0, **params))
+        else:
+            response = litellm.responses(custom_llm_provider=provider, timeout=timeout, max_retries=0, **params)
         items = [_plain(i) for i in (getattr(response, 'output', None) or [])]
         calls = [ToolCall(i.get("call_id"), i.get("name"), i.get("arguments") or "{}")
                  for i in items if i.get("type") == "function_call"]
@@ -406,8 +478,12 @@ def call_model_turn(request, timeout):
     else:
         if provider == 'anthropic':
             _map_context_window_stop_as_truncation()
-        response = litellm.completion(custom_llm_provider=provider, timeout=timeout, num_retries=0,
-                                      max_retries=0, **params)
+        if wall_clock:
+            response = run_async(_send_with_deadline(litellm.acompletion, timeout, check_dispatch, custom_llm_provider=provider,
+                                                     num_retries=0, max_retries=0, **params))
+        else:
+            response = litellm.completion(custom_llm_provider=provider, timeout=timeout, num_retries=0,
+                                          max_retries=0, **params)
         choice = response.choices[0] if response.choices else None
         message = getattr(choice, 'message', None)
         finish = getattr(choice, 'finish_reason', None)
