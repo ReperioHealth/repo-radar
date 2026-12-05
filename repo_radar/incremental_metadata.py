@@ -882,11 +882,12 @@ def run_full(repo_path, full_name, target, model, session, budget, baseline=None
         replace_after_admission = checkpoint is not None
     candidates = [(target, None)]
     resume_target = saved[0]['target'] if saved else None
-    # Resuming cannot move the summary behind its published commit. Full-only repositories also need HEAD.
+    # A published document needs a resolved commit to prove that resuming won't go behind it.
+    # Full-only repositories also need HEAD.
     if (resume_target and pin_target is not None
             and (resume_target == target
                  or not estimate_allowance and snap.is_ancestor(repo_path, resume_target, target))
-            and (baseline is None or snap.is_ancestor(repo_path, baseline, resume_target))):
+            and (baseline_sha is None if baseline is None else snap.is_ancestor(repo_path, baseline, resume_target))):
         candidates.insert(0, (resume_target, saved))
         replace_after_admission = False
     for commit, previous in candidates:
