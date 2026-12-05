@@ -1,4 +1,7 @@
+import re
 import types
+
+import pytest
 
 from repo_radar.metadata import (
     PARSE_STATUS_DEGRADED,
@@ -7,6 +10,7 @@ from repo_radar.metadata import (
     extract_between,
     looks_degraded,
     parse_llm_response,
+    redact_secrets,
 )
 
 
@@ -320,6 +324,50 @@ def test_degraded_response_redacts_high_confidence_secrets(tmp_path):
                    "supersecretvalue123", "example-only-value", "MIIEow=="):
         assert leaked not in body, f"{leaked} survived redaction"
     assert "REDACTED" in body
+
+
+# Alternate untouched text and credential values, ending with untouched text.
+_CREDENTIAL_SAMPLES = (
+    ('{"DB_PASSWORD":', r'"abc\"defghijk"', '}'),
+    ('DB_PASSWORD=', r'"db-example-value\"', '\r\nLABEL="keep this"'),
+    ('DB_PASSWORD=', "'literal token: \"abc'", ' API_KEY=', r'"abc\"api-example-value"', ''),
+    ('DB_PASSWORD=', "'literal token: \"abc'", ' API_KEY=', r'"abc\"api-example-value"', ' LABEL="keep this"'),
+    ('DB_PASSWORD=', r"'db-example-value\'", ' API_KEY=', r"'api-example-value\'", ';'),
+    ("""{"description":"Next token: ' opens a quoted literal","language":"shell"}""",),
+    (r"""LABEL='API_KEY="abc\"public-example"'""",),
+    ('DB_PASSWORD=', r'"db-example-value\"', ' LABEL=" keep this"'),
+    ('{"DB_PASSWORD":', r'"db-example-value\"tail"', '}'),
+    ('{"DB_PASSWORD":', r'"abc\"defghijk"', ',"label":"garder ceci ☀"}'),
+)
+
+
+@pytest.mark.parametrize('parts', _CREDENTIAL_SAMPLES, ids=[
+    'escaped-json', 'truncated-line', 'mixed-quotes', 'mixed-quotes-with-label',
+    'literal-backslashes', 'description', 'nested-in-label', 'truncated-with-label',
+    'extends-legacy-mask', 'unicode-label',
+])
+def test_credential_redaction_respects_quoted_values(parts):
+    assert redact_secrets(''.join(parts)) == '[REDACTED]'.join(parts[::2])
+
+
+def test_credential_redaction_covers_dev_spans_and_preserves_surrounding_bytes():
+    dev_pattern = re.compile(
+        r'(?i)\b((?:[a-z0-9]+[_-]+)*(?:api[_-]?key|secret|password|passwd|token|access[_-]?key)'
+        r'["\']?[ \t]*[:=][ \t]*)(?:"[^"\r\n]{8,}"|\'[^\'\r\n]{8,}\'|[^\s"\'<>,;]{8,})')
+    marker = b'[REDACTED]'
+    for parts in _CREDENTIAL_SAMPLES:
+        original = ''.join(parts)
+        redacted = redact_secrets(original).encode('utf-8')
+        spans = []
+        offset = 0
+        for index, part in enumerate(parts):
+            end = offset + len(part)
+            if index % 2:
+                spans.append((offset, end))
+            offset = end
+        for match in dev_pattern.finditer(original):
+            assert any(start <= match.end(1) and match.end() <= end for start, end in spans), original
+        assert redacted.split(marker) == [part.encode('utf-8') for part in parts[::2]]
 
 
 def test_degraded_response_is_size_capped(tmp_path):
