@@ -6,6 +6,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+- Repo Radar keeps track of the active full rebuild and the repositories waiting for it, so that progress data is available when the Progress window reopens during a sync.
+
 ### Fixed
 - Full summary rebuilds start fresh instead of resuming saved progress when Git cannot find the commit of the published summary.
 - When a full rebuild is refused, eligible daily updates run at HEAD and keep saved chunks. Rebuilds resume only at or after the published commit and save new progress after temporary checkpoint read errors.
