@@ -1889,6 +1889,41 @@ def test_full_build_skips_a_checkpoint_older_than_the_published_summary(monkeypa
     assert 'old chunk analysis' not in fake.sends[-1][1] and not checkpoint.exists()
 
 
+@pytest.mark.parametrize('has_summary', [True, False], ids=['unresolved-summary', 'first-build'])
+def test_full_build_resume_without_a_resolved_baseline(monkeypatch, tmp_path, has_summary):
+    repo, base, pristine = setup_pristine(monkeypatch, tmp_path)
+    if not has_summary:
+        (pristine / 'app-abc1234.md').unlink()
+    repo.write('src/m0.py', 'marker = "checkpoint content"\n')
+    original = repo.commit()
+    counts = FileCounts(30_000)
+    cut_off = gemini_text('partial analysis', finish='MAX_TOKENS')
+    GeminiFake(monkeypatch, lambda _stage, prompt:
+               cut_off if '(chunk 2/3)' in prompt else 'saved chunk analysis')
+    assert full_build(pristine, repo, counts).status == 'failed'
+    checkpoint = pristine / im.STATE_DIR_NAME / 'app-abc1234.full-build'
+    assert json.loads(checkpoint.read_text())['fingerprint']['target'] == original
+
+    repo.write('src/m0.py', 'marker = "fresh HEAD content"\n')
+    head = repo.commit()
+    resolve_commit = snap.resolve_commit
+    monkeypatch.setattr(snap, 'resolve_commit', lambda path, rev: None if rev == base else resolve_commit(path, rev))
+    fake = GeminiFake(monkeypatch, lambda _stage, prompt: FULL_REPLY if 'Please synthesize' in prompt else 'new chunk')
+
+    rebuilt = full_build(pristine, repo, counts)
+
+    expected_target = head if has_summary else original
+    assert (rebuilt.status, rebuilt.target) == ('published', expected_target), rebuilt
+    assert im.load_document(pristine, 'app-abc1234').info['last_commit'] == expected_target
+    prompts = [prompt for _stage, prompt, _body in fake.sends]
+    if has_summary:
+        assert len(prompts) == 4 and '(chunk 1/3)' in prompts[0] and 'fresh HEAD content' in prompts[0]
+        assert 'saved chunk analysis' not in prompts[-1]
+    else:
+        assert len(prompts) == 3 and '(chunk 2/3)' in prompts[0]
+        assert 'saved chunk analysis' in prompts[-1]
+
+
 @pytest.mark.parametrize('reason', ['no metadata document', 'configured model changed'])
 def test_full_build_resumes_when_the_original_reason_still_applies(monkeypatch, tmp_path, reason):
     repo, target, pristine = setup_pristine(monkeypatch, tmp_path)
