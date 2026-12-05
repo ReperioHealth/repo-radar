@@ -18,6 +18,7 @@ import os
 import re
 import tempfile
 from collections import namedtuple
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -796,7 +797,7 @@ def pinned_files(snapshot, exclusions):
 
 def run_full(repo_path, full_name, target, model, session, budget, baseline=None, *, inherited,
              estimate_allowance=False, cost_ratio=None, checkpoint=None, baseline_sha=None,
-             pin_target=None, log=lambda *a: None):
+             pin_target=None, log=lambda *a: None, report_progress=None):
     """A complete document built from the pinned commit by the shared summary pipeline's full adapter
     (summary_pipeline.FullBuild), with the existing full-generation prompts and output format. Never written
     directly: the caller publishes it. `inherited` is the previous document's credential exclusions
@@ -928,6 +929,7 @@ def run_full(repo_path, full_name, target, model, session, budget, baseline=None
         discard()
     if checkpoint is not None and fingerprint is not None:
         build.save_analyses = lambda texts: _write_full_checkpoint(checkpoint, fingerprint, texts)
+    build.report_progress = report_progress
     resumed = bool(build.analyses)
     try:
         text = build.run(plan)
@@ -1176,7 +1178,7 @@ def update_repository(pristine_dir, repo_path, cache_name, repo_config, model, s
                       now=None, run_incremental_fn=None, run_full_fn=None, log=lambda *a, **k: None,
                       missing_credential=None, full_rebuild_days=DEFAULT_INCREMENTAL_FULL_REBUILD_DAYS, clock=None,
                       trigger='manual', update_limit_usd=None, failure_stop=None, spending=None,
-                      allow_incremental=True):
+                      allow_incremental=True, rebuild_progress=None):
     """Decide and, when needed, update one repository's metadata. Never raises an Exception:
     every failure, from reading the baseline to the last state write, keeps the previous document,
     is recorded when storage allows, and comes back as a failed or skipped Outcome. Outcome.state_error
@@ -1321,10 +1323,14 @@ def update_repository(pristine_dir, repo_path, cache_name, repo_config, model, s
             resume = {} if run_full_fn else {'checkpoint': checkpoint, 'baseline_sha': attempt['baseline_doc_sha256'],
                                              'pin_target': pin_target, 'log': log}
             try:
-                candidate = (run_full_fn or run_full)(repo_path, full_name, target, model, session, budget,
-                                                      baseline=document_commit(repo_path, doc), inherited=inherited,
-                                                      estimate_allowance=not allow_incremental,
-                                                      cost_ratio=_valid_ratio(state.get(REBUILD_COST_RATIO)), **resume)
+                with (rebuild_progress() if rebuild_progress else nullcontext()) as report:
+                    if report is not None and not run_full_fn:
+                        resume['report_progress'] = report
+                    candidate = (run_full_fn or run_full)(
+                        repo_path, full_name, target, model, session, budget,
+                        baseline=document_commit(repo_path, doc), inherited=inherited,
+                        estimate_allowance=not allow_incremental,
+                        cost_ratio=_valid_ratio(state.get(REBUILD_COST_RATIO)), **resume)
             except (RebuildRefused, WeeklyCapRefused) as refusal:
                 # Refused before anything was admitted or sent: the daily update runs in its place when a diff from
                 # the current document is possible. Any rebuild the estimate refuses qualifies; a weekly-cap refusal

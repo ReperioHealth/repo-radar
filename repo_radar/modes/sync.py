@@ -10,6 +10,7 @@ import hashlib
 from pathlib import Path
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import partial
 import threading
 from collections import namedtuple
 
@@ -26,6 +27,7 @@ from repo_radar.constants import GREEN, BLUE, CYAN, YELLOW, RED, BOLD, RESET, RE
 from repo_radar.git import run_git_command, determine_preferred_branch, get_repo_status
 from repo_radar.llm import get_ai_model, provider_for_model
 from repo_radar.preflight import PreflightSession
+from repo_radar.rebuild_progress import RebuildProgress
 from repo_radar.spending import Spending, SpendingError, policy_from_config, stop_on_sigterm
 from repo_radar.model_catalog import is_known_model
 from repo_radar.metadata import read_attempt_state, regenerate_index
@@ -306,7 +308,7 @@ def _incremental_policy(args):
     return policy if isinstance(policy, tuple) and len(policy) == 2 else incremental_spending_policy(None)[:2]
 
 
-def generate_repo_metadata(task_data, session, args, ctx):
+def generate_repo_metadata(task_data, session, args, ctx, *, rebuild_progress=None, queued_repos=()):
     """Metadata for one repository, through the one shared worker (incremental_metadata.update_repository).
 
     The worker decides between nothing, a full rebuild and, only for a repository opted in to incremental
@@ -327,6 +329,8 @@ def generate_repo_metadata(task_data, session, args, ctx):
         ctx.meta_progress.update(task_id, completed=percent, status=f"[{task_color}]{message}[/{task_color}]")
         _incremental_status(args, full_name, short_id, f'🔎 {message}', percent, color)
 
+    progress_options = ({'rebuild_progress': partial(rebuild_progress.track, full_name, queued_repos)}
+                        if rebuild_progress is not None else {})
     try:
         outcome = incremental_metadata.update_repository(
             PRISTINE_DIR, PRISTINE_DIR / cache_name, cache_name, repo_config, model, session,
@@ -337,7 +341,7 @@ def generate_repo_metadata(task_data, session, args, ctx):
             trigger=resolve_trigger(default='cli'),
             update_limit_usd=_incremental_policy(args)[0], failure_stop=_incremental_policy(args)[1],
             spending=getattr(args, '_spending', None),
-            allow_incremental=full_name in getattr(args, '_incremental_repos', ()))
+            allow_incremental=full_name in getattr(args, '_incremental_repos', ()), **progress_options)
     except Exception as e:
         outcome = _escaped_incremental_outcome(cache_name, full_name, e)
     return _report_incremental(task_data, outcome, model, args, ctx)
@@ -467,6 +471,7 @@ def sync_mode(args):
     # call that skipped cli.py (most of this module's own test suite, and any future direct
     # caller) falls back to minting its own. Best-effort throughout -- see `_activity_start` /
     # `_activity_terminal`; a history-write failure can never alter the sync below.
+    attempt_started_at = time.time()
     activity_writer = getattr(args, '_activity_writer', None) or _mint_activity_writer()
     _activity_start(activity_writer)
 
@@ -479,7 +484,8 @@ def sync_mode(args):
     attempt_id = _progress_attempt_id() or getattr(activity_writer, 'activity_id', None)
     if not isinstance(attempt_id, str) or not attempt_id:
         attempt_id = uuid.uuid4().hex
-    set_status_attempt(attempt_id, resolve_channel())
+    run_channel = resolve_channel()
+    set_status_attempt(attempt_id, run_channel)
     send_status_update('sync-lifecycle', {'phase': 'starting'}, args.status_server)
 
     def _terminal(outcome, **summary):
@@ -529,7 +535,6 @@ def sync_mode(args):
     # "manual" for every run, launchd jobs included. 'cli' is the honest default for an
     # undeclared invocation: it means "something ran this directly".
     run_trigger = resolve_trigger(default='cli')
-    run_channel = resolve_channel()
     run_mode_name = run_mode(
         skip_metadata=bool(getattr(args, 'skip_metadata', False)),
         metadata_only=bool(getattr(args, 'metadata_only', False)),
@@ -1181,29 +1186,37 @@ Stack Trace:
 
         # Use only 1 worker for LLM calls to avoid rate limits
         # Processing sequentially is slower but prevents rate limit errors
-        max_metadata_workers = 1
+        rebuild_progress = RebuildProgress(CONFIG_DIR, attempt_id, run_channel, attempt_started_at)
+        queued_names = tuple(task[0]['full_name'] for task in repos_needing_metadata)
+
+        def generate_next(index, task_data):
+            return generate_repo_metadata(task_data, session, args, ctx,
+                                          rebuild_progress=rebuild_progress, queued_repos=queued_names[index + 1:])
 
         # Run metadata generation with live progress. ONE PreflightSession is shared across every
         # repo in this phase, so its authoritative-count memo and per-model breaker are process-wide
         # (intended: identical prompts are counted once; a model that degrades stays degraded).
         # Stop (SIGTERM) in this phase closes this process's open spending holds and exits 143 at once; the
         # network wait's own handler has already been restored by now.
-        with PreflightSession() as session, stop_on_sigterm(getattr(args, '_spending', None)):
+        with PreflightSession() as session, stop_on_sigterm(getattr(args, '_spending', None),
+                                                          on_stop=rebuild_progress.stop):
             ctx = SyncContext(meta_progress, meta_tasks, stats, stats_lock, sync_logger, console)
             with Live(meta_progress, console=console, refresh_per_second=10):
-                with ThreadPoolExecutor(max_workers=max_metadata_workers) as executor:
-                    futures = {executor.submit(lambda td: generate_repo_metadata(td, session, args, ctx), task_data): task_data
-                               for task_data in repos_needing_metadata}
-
-                    for future in as_completed(futures):
-                        try:
-                            future.result()
-                        except Exception as e:
-                            task_data = futures[future]
-                            full_name = task_data[0]['full_name']
-                            # Same reporting as any other failure, counted once.
-                            _report_incremental(task_data, _escaped_incremental_outcome(task_data[1], full_name, e),
-                                                get_ai_model(), args, ctx)
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    try:
+                        futures = {executor.submit(generate_next, index, task): task
+                                   for index, task in enumerate(repos_needing_metadata)}
+                        for future in as_completed(futures):
+                            try:
+                                future.result()
+                            except Exception as e:
+                                task_data = futures[future]
+                                full_name = task_data[0]['full_name']
+                                # Same reporting as any other failure, counted once.
+                                _report_incremental(task_data, _escaped_incremental_outcome(task_data[1], full_name, e),
+                                                    get_ai_model(), args, ctx)
+                    finally:
+                        rebuild_progress.stop()
 
         console.print()
 

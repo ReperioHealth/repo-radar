@@ -215,11 +215,12 @@ class Executor:
     authoritative reserves the model's whole input limit, since a local estimate is no bound on a bill."""
 
     def __init__(self, model, session, budget, identity, deadline=None, clock=None, width=1, conservative_cost=False,
-                 full_build=False):
+                 full_build=False, before_send=None):
         self.model, self.session, self.budget, self.identity = model, session, budget, identity
         self.deadline, self.clock = deadline, clock or time.monotonic
         self.width, self.conservative_cost = width, conservative_cost
         self.full_build = full_build
+        self.before_send = before_send
         self.calls = []          # one record per launched request
 
     def unpaid(self):
@@ -303,6 +304,8 @@ class Executor:
 
         def send(item, reservation):
             self.budget.check_dispatch()   # a Stop since the wave was reserved: this send doesn't start
+            if self.before_send is not None:
+                self.before_send(item)
             started = time.monotonic()
             timeout = item.seconds if left is None else min(item.seconds, left)
             try:
@@ -1052,8 +1055,10 @@ class FullBuild:
     def __init__(self, full_name, files, model, session, budget, log=None):
         self.full_name, self.files, self.model, self.budget = full_name, files, model, budget
         self.executor = Executor(model, session, budget, lambda item: item.request, conservative_cost=True,
-                                 full_build=True)
+                                 full_build=True, before_send=self._report_request)
         self.log = log or (lambda *a, **k: None)
+        self.report_progress = None
+        self.saved_chunk_count = 0
         self.nodes = []
         self.sent = 0                # requests started, for saying where a failure happened
         self.syntheses = 0
@@ -1084,6 +1089,14 @@ class FullBuild:
         self.record = {'stage': item.stage, 'call': self.sent, 'chunk': chunk, 'chunks': chunks, 'max_output': item.output}
         self.budget.extra['full_stage'] = self.record
         return item
+
+    def _report_request(self, item):
+        if self.report_progress is None:
+            return
+        if item.stage == 'chunk':
+            self.report_progress('chunks', self.record['chunk'], self.record['chunks'], self.saved_chunk_count)
+        elif item.stage == 'single':
+            self.report_progress('single', 1, 1, 0)
 
     def _text(self, turn):
         self.record.update(turn.diagnostics or {})
@@ -1264,6 +1277,8 @@ class FullBuild:
     def groups(self, nodes, level):
         """Contiguous groups, each as many analyses as one complete reduction request can hold. The depth and
         call guards stop the build rather than excerpt anything."""
+        if level == 1 and self.report_progress is not None:
+            self.report_progress('combining', len(nodes), len(nodes), self.saved_chunk_count)
         from repo_radar import llm
         if level > llm.SYNTHESIS_MAX_DEPTH:
             raise im.StaleUpdate(f"full synthesis: {len(nodes)} analyses still don't fit one request after "
@@ -1408,6 +1423,7 @@ class FullBuild:
     def run(self, plan=None):
         """The full document's text, in the existing full format, from `plan` (prepare()'s, by default)."""
         plan = plan or self.prepare()
+        self.saved_chunk_count = len(self.analyses)
         if plan.single is not None:
             [node] = _settle_wave(self, [self._start(plan.single)],
                                   lambda _i, _item, turn: Node('single', frozenset(), frozenset(), None, self._text(turn)))
