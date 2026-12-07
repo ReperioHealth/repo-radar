@@ -3,17 +3,18 @@
 import json
 import logging
 import threading
+import time
 from contextlib import contextmanager
 
 from repo_radar.metadata import write_text_atomic
 
 
 class RebuildProgress:
-    def __init__(self, config_dir, attempt_id, channel, started_at):
+    def __init__(self, config_dir, attempt_id, channel, clock=time.time):
         self.path = config_dir / f'rebuild-progress-{channel}.json'
         self.attempt_id = attempt_id
         self.channel = channel
-        self.started_at = started_at
+        self._clock = clock
         # SIGTERM can interrupt the main thread during its normal stop().
         self._lock = threading.RLock()
         self._stopped = False
@@ -21,6 +22,10 @@ class RebuildProgress:
 
     @contextmanager
     def track(self, repo, queued_repos):
+        # One clock read per repository. A later repository in the same sync
+        # must not inherit the sync's start, or the previous rebuild's start.
+        started_at = self._clock()
+
         def report(stage, chunk, total, saved):
             with self._lock:
                 if self._stopped:
@@ -29,7 +34,7 @@ class RebuildProgress:
                     'attemptId': self.attempt_id, 'channel': self.channel,
                     'repo': repo, 'stage': stage,
                     'chunk': chunk, 'chunkTotal': total, 'savedChunks': saved,
-                    'startedAt': self.started_at, 'queuedRepos': queued_repos,
+                    'startedAt': started_at, 'queuedRepos': queued_repos,
                 }
                 try:
                     self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

@@ -15,7 +15,7 @@ def _metadata_worker(monkeypatch, tmp_path):
     monkeypatch.setattr(sync, 'get_ai_model', lambda: GEMINI)
     task = (REPO_CONFIG, 'app-abc1234', None, 'app', 'cyan', 1)
     config = tmp_path / 'config'
-    progress = RebuildProgress(config, 'test-attempt', 'dev', 1234.5)
+    progress = RebuildProgress(config, 'test-attempt', 'dev', clock=lambda: 1234.5)
 
     def run(tokens):
         ctx, _events = _ctx()
@@ -75,3 +75,38 @@ def test_rebuild_progress_write_error_does_not_fail_metadata(monkeypatch, tmp_pa
     assert not path.exists()
     assert list(path.parent.iterdir()) == []
     assert caplog.text.count('Could not write rebuild progress') == 1
+
+
+def test_started_at_is_captured_when_each_rebuild_starts(tmp_path):
+    stamps = [1_700_000_000.0, 1_700_000_900.0]
+    calls = []
+
+    def clock():
+        calls.append('tick')
+        return stamps[len(calls) - 1]
+
+    progress = RebuildProgress(tmp_path, 'test-attempt', 'dev', clock=clock)
+    assert calls == []
+    path = tmp_path / 'rebuild-progress-dev.json'
+    stages = (
+        ('chunks', 1, 3, 0),
+        ('chunks', 2, 3, 1),
+        ('chunks', 3, 3, 1),
+        ('combining', 3, 3, 1),
+    )
+
+    def run_rebuild(repo):
+        seen = []
+        with progress.track(repo, ('o/next',)) as report:
+            for stage, chunk, total, saved in stages:
+                report(stage, chunk, total, saved)
+                payload = json.loads(path.read_text())
+                assert (payload['repo'], payload['stage'], payload['chunk'], payload['savedChunks']) == (
+                    repo, stage, chunk, saved)
+                seen.append(payload['startedAt'])
+        assert not path.exists()
+        return seen
+
+    assert run_rebuild('o/first') == [stamps[0]] * len(stages)
+    assert run_rebuild('o/second') == [stamps[1]] * len(stages)
+    assert calls == ['tick', 'tick']

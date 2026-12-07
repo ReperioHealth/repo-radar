@@ -471,7 +471,6 @@ def sync_mode(args):
     # call that skipped cli.py (most of this module's own test suite, and any future direct
     # caller) falls back to minting its own. Best-effort throughout -- see `_activity_start` /
     # `_activity_terminal`; a history-write failure can never alter the sync below.
-    attempt_started_at = time.time()
     activity_writer = getattr(args, '_activity_writer', None) or _mint_activity_writer()
     _activity_start(activity_writer)
 
@@ -1186,7 +1185,7 @@ Stack Trace:
 
         # Use only 1 worker for LLM calls to avoid rate limits
         # Processing sequentially is slower but prevents rate limit errors
-        rebuild_progress = RebuildProgress(CONFIG_DIR, attempt_id, run_channel, attempt_started_at)
+        rebuild_progress = RebuildProgress(CONFIG_DIR, attempt_id, run_channel)
         queued_names = tuple(task[0]['full_name'] for task in repos_needing_metadata)
 
         def generate_next(index, task_data):
