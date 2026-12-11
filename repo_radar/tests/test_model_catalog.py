@@ -10,7 +10,7 @@ def test_openai_split_family_is_vendor_exact():
     for m in ("gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.3-codex"):
         assert (mc.get_caps(m).total_context, mc.get_caps(m).max_input, mc.get_caps(m).max_output) == (400000, 272000, 128000), m
 def test_shared_window_models_total_equals_max_input():
-    for m in ("claude-opus-5", "gpt-4o", "gpt-4.1", "gemini/gemini-3.6-flash", "o3"):
+    for m in ("claude-opus-5", "gpt-4o", "gpt-4.1", "gemini/gemini-3.6-flash", "gpt-5.5-pro"):
         assert mc.get_caps(m).total_context == mc.get_caps(m).max_input, m
 def test_unknown_absent():
     assert mc.is_known_model("no-such") is False and mc.get_caps("no-such") is None

@@ -104,9 +104,6 @@ const MODEL_CAPS = {
   'gpt-4.1-mini': { max_input: 1047576, max_output: 32768 },
   'gpt-4o': { max_input: 128000, max_output: 16384 },
   'gpt-4o-mini': { max_input: 128000, max_output: 16384 },
-  'gpt-5': { max_input: 272000, max_output: 128000 },
-  'gpt-5-mini': { max_input: 272000, max_output: 128000 },
-  'gpt-5-nano': { max_input: 272000, max_output: 128000 },
   'gpt-5.1': { max_input: 272000, max_output: 128000 },
   'gpt-5.2': { max_input: 272000, max_output: 128000 },
   'gpt-5.2-pro': { max_input: 272000, max_output: 128000 },
@@ -126,8 +123,6 @@ const MODEL_CAPS = {
   'gpt-6.1-sol': { max_input: 922000, max_output: 128000 },
   'gpt-6.2-sol': { max_input: 922000, max_output: 128000 },
   'gpt-6.1-terra': { max_input: 922000, max_output: 128000 },
-  'o3': { max_input: 200000, max_output: 100000 },
-  'o3-pro': { max_input: 200000, max_output: 100000 },
 };
 
 const KNOWN_MODEL_IDS = new Set(Object.keys(MODEL_CAPS));
@@ -178,17 +173,12 @@ const MODEL_SUGGESTIONS = {
   'gpt-5.6-terra': 'gpt-6.1-terra',
   'gpt-5.6-luna': 'gpt-6-luna',
   // Models with an announced shutdown, offered their tier's newest model ahead of it.
-  'gpt-5': 'gpt-6.1-sol',
   'gpt-5.1': 'gpt-6.1-sol',
   'gpt-4.1': 'gpt-6.1-sol',
   'gpt-4o': 'gpt-6.1-sol',
-  'o3': 'gpt-6.1-sol',
-  'gpt-5-mini': 'gpt-6.1-terra',
   'gpt-4.1-mini': 'gpt-6.1-terra',
   'gpt-4o-mini': 'gpt-6.1-terra',
-  'gpt-5-nano': 'gpt-6-luna',
   'gpt-5.4-nano': 'gpt-6-luna',
-  'o3-pro': 'gpt-5.5-pro',
   'gemini/gemini-3-flash-preview': 'gemini/gemini-3.8-flash',
   // gpt-5.3-codex has none: it is already the newest of its tier, and a suggestion never crosses tiers.
 };
