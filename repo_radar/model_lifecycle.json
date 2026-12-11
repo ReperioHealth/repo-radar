@@ -511,6 +511,12 @@
     "source_url": "https://developers.openai.com/api/docs/deprecations"
   },
   {
+    "id": "gpt-6.2-sol",
+    "status": "active",
+    "shutdown_date": null,
+    "source_url": "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
+  },
+  {
     "id": "o1",
     "status": "retired",
     "shutdown_date": "2026-10-23",

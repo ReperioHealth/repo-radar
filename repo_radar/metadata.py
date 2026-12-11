@@ -335,14 +335,14 @@ def rebuild_waiting_label(state, document_text, info):
     return f"rebuild waiting: {waiting}"
 
 
-def write_text_atomic(path, text):
+def write_text_atomic(path, text, *, mode=0o644):
     """Replace `path` with `text` via a sibling temporary file, so readers see old or new, never part."""
     path = Path(path)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix='.tmp')
     try:
         with os.fdopen(fd, 'w') as handle:
             handle.write(text)
-        os.chmod(tmp, 0o644)
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         try:

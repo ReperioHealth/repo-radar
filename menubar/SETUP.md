@@ -96,9 +96,9 @@ The snippet tells the assistant where `~/repos-pristine/` is, how to read the `I
 
 ## AI Model Options
 
-Set via Settings or the `AI_MODEL` environment variable. The Settings dropdown lists 30 models in six groups. It can also show a saved model that Repo Radar still supports.
+Set via Settings or the `AI_MODEL` environment variable. The Settings dropdown lists 31 models in six groups. It can also show a saved model that Repo Radar still supports.
 
-- **⭐ Recommended** — Claude Sonnet 5.5 (default, 1M context), Claude Opus 5.5, Claude Haiku 5.5, Gemini 3.8 Flash, Gemini 3.5 Flash-Lite, GPT-6.1 Sol, GPT-6.1 Terra, GPT-6 Luna
+- **⭐ Recommended** — Claude Sonnet 5.5 (default, 1M context), Claude Opus 5.5, Claude Haiku 5.5, Gemini 3.8 Flash, Gemini 3.5 Flash-Lite, GPT-6.1 Sol, GPT-6.2 Sol (opt-in), GPT-6.1 Terra, GPT-6 Luna
 - **Higher capability (higher cost)** — Claude Fable 5.1, GPT-6 Astra, Gemini 4 Argon
 - **Anthropic (older)** — Claude Sonnet 5, Claude Opus 5, Claude Fable 5, Claude Opus 4.8, Claude Opus 4.7, Claude Sonnet 4.6, Claude Haiku 4.5
 - **Google (older)** — Gemini 3.6 Flash, Gemini 3.1 Flash-Lite, Gemini 3.1 Pro (Preview), Gemini 2.5 Pro and Gemini 2.5 Flash (both for existing users only)

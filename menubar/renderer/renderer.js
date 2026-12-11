@@ -50,6 +50,9 @@ function log(...args) {
 }
 
 let repoStates = new Map(); // Map of repo name -> { status, percent, color, fullName, details }
+let rebuildProgress = null;
+let rebuildProgressTimer = null;
+const MINUTE_MS = 60_000;
 let allRepos = []; // List of all repos to sync
 let stats = {
     completed: 0,
@@ -120,6 +123,76 @@ function escapeHtml(text) {
     return div.innerHTML;
 }
 
+function isRepoError(status) {
+    // Success and progress notices can include details about a recoverable error.
+    if (status.startsWith('✓') || status.startsWith('🔎')) return false;
+    return status.includes('✗') || status.includes('error') || status.includes('failed');
+}
+
+function isTerminalRepo(state) {
+    return state && (state.percent >= 100 || isRepoError(state.status));
+}
+
+function rebuildElapsedMs() {
+    return Date.now() - rebuildProgress.startedAt * 1000;
+}
+
+function renderRepoStatus(repoName, elapsedMs) {
+    const state = repoStates.get(repoName);
+    const statusEl = document.getElementById(`repo-${repoName}`)?.querySelector('.repo-progress-status');
+    if (!state || !statusEl) return;
+
+    if (rebuildProgress && !isTerminalRepo(state)) {
+        const { repo, stage, chunk, chunkTotal, savedChunks, queuedRepos } = rebuildProgress;
+        if (repoName === repo) {
+            const stageText = {
+                chunks: `Chunk ${chunk} of ${chunkTotal}`,
+                combining: 'Combining summaries',
+                single: 'Rebuilding summary'
+            }[stage];
+            const minutes = Math.max(0, Math.floor((elapsedMs ?? rebuildElapsedMs()) / MINUTE_MS));
+            const resumed = savedChunks > 0 && stage !== 'single'
+                ? ` · Resumed · ${savedChunks} saved chunk${savedChunks === 1 ? '' : 's'}`
+                : '';
+            statusEl.textContent = `${stageText} · ${minutes} min elapsed${resumed}`;
+            return;
+        }
+        if (queuedRepos.includes(repoName)) {
+            statusEl.textContent = `Waiting for ${repo} full rebuild`;
+            return;
+        }
+    }
+
+    statusEl.textContent = state.status;
+    if (state.percent >= 100 && !isRepoError(state.status) && !state.status.includes('✓')) {
+        const checkmark = document.createElement('span');
+        checkmark.style.color = '#0dbc79';
+        checkmark.textContent = ' ✓';
+        statusEl.appendChild(checkmark);
+    }
+}
+
+function refreshRebuildClock() {
+    const elapsedMs = rebuildElapsedMs();
+    renderRepoStatus(rebuildProgress.repo, elapsedMs);
+    // Recalculate from wall time on every tick, including the first tick after sleep.
+    const delay = Math.ceil(MINUTE_MS - elapsedMs % MINUTE_MS);
+    rebuildProgressTimer = setTimeout(refreshRebuildClock, delay);
+}
+
+function setRebuildProgress(progress) {
+    clearTimeout(rebuildProgressTimer);
+    rebuildProgressTimer = null;
+    const previous = rebuildProgress;
+    // A terminal row can arrive before the worker removes its last snapshot.
+    rebuildProgress = progress && !isTerminalRepo(repoStates.get(progress.repo)) ? progress : null;
+    const affected = new Set([...(previous?.queuedRepos ?? []), ...(rebuildProgress?.queuedRepos ?? [])]);
+    if (previous) affected.add(previous.repo);
+    if (rebuildProgress) affected.delete(rebuildProgress.repo);
+    for (const repo of affected) renderRepoStatus(repo);
+    if (rebuildProgress) refreshRebuildClock();
+}
+
 function updateRepoProgress(repoName, status, percent, color, details) {
     log('=== UPDATE REPO PROGRESS ===');
     log('Repo name:', repoName);
@@ -149,10 +222,10 @@ function updateRepoProgress(repoName, status, percent, color, details) {
         updateRepoDetails(repoName, details);
     }
     
-    // Update status text
-    const statusEl = item.querySelector('.repo-progress-status');
-    if (statusEl) {
-        statusEl.textContent = status;
+    if (rebuildProgress?.repo === repoName && isTerminalRepo(repoStates.get(repoName))) {
+        setRebuildProgress(null);
+    } else {
+        renderRepoStatus(repoName);
     }
     
     // Update progress bar
@@ -166,7 +239,7 @@ function updateRepoProgress(repoName, status, percent, color, details) {
     
     // Update item state class
     item.className = 'repo-progress-item';
-    const isError = status.includes('✗') || status.includes('error') || status.includes('failed');
+    const isError = isRepoError(status);
     if (percent >= 100) {
         if (isError) {
             item.classList.add('error');
@@ -181,10 +254,6 @@ function updateRepoProgress(repoName, status, percent, color, details) {
             // Turn progress bar green for completed
             if (progressBar) {
                 progressBar.style.backgroundColor = '#0dbc79';
-            }
-            // Add checkmark to status
-            if (statusEl && !statusEl.textContent.includes('✓')) {
-                statusEl.innerHTML = statusEl.textContent + ' <span style="color: #0dbc79;">✓</span>';
             }
         }
     } else if (percent > 0) {
@@ -295,7 +364,7 @@ function recalculateStats() {
     let errors = 0;
     
     repoStates.forEach((state, repoName) => {
-        const isError = state.status.includes('✗') || state.status.includes('error') || state.status.includes('failed');
+        const isError = isRepoError(state.status);
         
         if (state.percent >= 100) {
             completed++;
@@ -336,6 +405,9 @@ function updateStats(completed, running, total, errors) {
 
 // Listen for progress updates
 console.log('Renderer: Setting up IPC listeners');
+
+ipcRenderer.on('rebuild-progress', (event, progress) => setRebuildProgress(progress));
+window.addEventListener('unload', () => setRebuildProgress(null));
 
 ipcRenderer.on('progress-update', (event, data) => {
     log('=== PROGRESS UPDATE ===');
@@ -394,6 +466,7 @@ function updateRateLimitDisplay(rateLimitText) {
 // whose outcome permits it, and that view alone sets the heading and Stop.
 ipcRenderer.on('sync-complete', (event, syncStats) => {
     console.log('Sync complete:', syncStats);
+    setRebuildProgress(null);
     
     const repoCount = document.getElementById('repo-count');
     if (repoCount) {
@@ -417,6 +490,7 @@ ipcRenderer.on('sync-started', (event, data) => {
     log('Repos array length:', data.repos?.length);
     
     // Clear previous progress
+    setRebuildProgress(null);
     repoStates.clear();
     
     // Initialize all repos if provided
@@ -450,6 +524,7 @@ ipcRenderer.on('sync-started', (event, data) => {
 // index.html.
 ipcRenderer.on('sync-refused', (event, data) => {
     log('WARNING: sync refused before it started');
+    setRebuildProgress(null);
     repoStates.clear();
     updateStats(0, 0, 0, 0);
     applySyncRefused(document, data && data.reason);
@@ -462,6 +537,9 @@ ipcRenderer.on('sync-refused', (event, data) => {
 const { applySyncState } = require('../sync-state');
 ipcRenderer.on('sync-state', (event, view) => {
     log('Sync state:', view && view.phase, view && view.outcome);
+    if (rebuildProgress && (!view?.live || view.phase === 'finished' || view.attemptId !== rebuildProgress.attemptId)) {
+        setRebuildProgress(null);
+    }
     if (view && view.snapshot === false) {
         // Unknown, with no run established as current: nothing of an earlier run stays on screen
         // -- rows, summary or counters -- whether this arrives live or on replay. A known run whose
@@ -504,6 +582,7 @@ document.addEventListener('DOMContentLoaded', () => {
             // Confirm with user
             // Intent only: main answers with the resolved view, which no longer offers Stop.
             if (confirm('Are you sure you want to stop the sync?')) {
+                setRebuildProgress(null);
                 ipcRenderer.send('stop-sync');
             }
         });

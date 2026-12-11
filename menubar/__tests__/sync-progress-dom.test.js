@@ -82,7 +82,7 @@ class Element_ extends Node_ {
     child.parentNode = null;
     return child;
   }
-  addEventListener() {}
+  addEventListener(ev, fn) { (this.listeners ??= {})[ev] = fn; }
   *_walk() {
     for (const c of this.children) {
       if (c.nodeType !== 1) continue;
@@ -156,6 +156,9 @@ function makeClock() {
   const timers = new Map();
   const add = (fn, ms, every) => { const id = ++seq; timers.set(id, { at: now + Math.max(0, ms || 0), fn, every }); return id; };
   return {
+    now: () => 1_800_000_000_000 + now,
+    pending: () => timers.size,
+    suspend: (ms) => { now += ms; },
     setTimeout: (fn, ms) => add(fn, ms, null),
     setInterval: (fn, ms) => add(fn, ms, Math.max(1, ms || 1)),
     clearTimeout: (id) => timers.delete(id),
@@ -168,7 +171,7 @@ function makeClock() {
         for (const [id, t] of timers) if (t.at <= end && (!next || t.at < next[1].at || (t.at === next[1].at && id < next[0]))) next = [id, t];
         if (!next) break;
         const [id, t] = next;
-        now = t.at;
+        now = Math.max(now, t.at);
         if (t.every) t.at += t.every; else timers.delete(id);
         t.fn();
       }
@@ -179,20 +182,25 @@ function makeClock() {
 
 // ---- the renderer --------------------------------------------------------------------------
 
-function loadRenderer() {
+function loadRenderer(clock) {
   const doc = makeDocument();
   const listeners = {};
+  const windowListeners = {};
+  const sent = [];
+  const window = { addEventListener: (ev, fn) => { windowListeners[ev] = fn; } };
+  class ClockDate extends Date { static now() { return clock.now(); } }
   const ipcRenderer = {
     on: (ch, fn) => { (listeners[ch] = listeners[ch] || []).push(fn); },
-    send: () => {},
+    send: (ch) => sent.push(ch),
   };
   const req = Module.createRequire(RENDERER);
   const localRequire = (id) => (id === 'electron' ? { ipcRenderer } : req(id));
   const { applySyncRefused } = req('./sync-refused.js');
   const src = fs.readFileSync(RENDERER, 'utf8');
-  const fn = vm.runInThisContext(`(function (exports, require, module, __filename, __dirname, document, applySyncRefused, confirm) {${src}\n})`, { filename: RENDERER });
+  const fn = vm.runInThisContext(`(function (exports, require, module, __filename, __dirname, document, applySyncRefused, confirm, window, Date, setTimeout, clearTimeout) {${src}\n})`, { filename: RENDERER });
   const mod = { exports: {} };
-  fn(mod.exports, localRequire, mod, RENDERER, path.dirname(RENDERER), doc, applySyncRefused, () => true);
+  fn(mod.exports, localRequire, mod, RENDERER, path.dirname(RENDERER), doc, applySyncRefused, () => true,
+    window, ClockDate, clock.setTimeout, clock.clearTimeout);
   (doc.listeners.DOMContentLoaded || []).forEach((f) => f());
   const deliver = (ch, ...args) => (listeners[ch] || []).forEach((f) => f({}, ...args));
   const rows = () => Object.fromEntries(doc.getElementById('repos-list').querySelectorAll('.repo-progress-item')
@@ -201,6 +209,8 @@ function loadRenderer() {
     doc,
     deliver,
     rows,
+    sent,
+    unload: () => windowListeners.unload?.(),
     status: () => doc.getElementById('status-text').textContent,
     stopEnabled: () => !doc.getElementById('stop-sync-btn').disabled,
   };
@@ -244,7 +254,7 @@ function makeHarness(t, { channel = 'stable', home: sharedHome = null } = {}) {
       // The page loads a little later, as it does in Electron.
       clock.setTimeout(() => {
         if (this.destroyed) return;
-        this.renderer = loadRenderer();
+        this.renderer = loadRenderer(clock);
         this.loading = false;
         this.emit('ready-to-show');
         this.webContents.emit('did-finish-load');
@@ -253,7 +263,7 @@ function makeHarness(t, { channel = 'stable', home: sharedHome = null } = {}) {
     isDestroyed() { return this.destroyed; }
     show() {}
     focus() {}
-    close() { this.destroyed = true; this.emit('closed'); }
+    close() { this.renderer?.unload(); this.destroyed = true; this.emit('closed'); }
   }
 
   class FakeNotification { constructor(o) { this.o = o; } show() { h.notifications.push(this.o); } static isSupported() { return true; } }
@@ -345,6 +355,187 @@ function makeHarness(t, { channel = 'stable', home: sharedHome = null } = {}) {
 }
 
 // ---- cases ---------------------------------------------------------------------------------
+
+test('manual and scheduled rebuild progress replays elapsed time and respects the attempt and channel', (t) => {
+  for (const manual of [true, false]) {
+    const h = makeHarness(t);
+    const repo = 'one/api';
+    const queued = 'two/api';
+    let worker;
+    if (manual) {
+      h.writeConfig([repo, queued]);
+      h.main.triggerSync({ showWindow: false });
+      const { child, env } = h.spawn();
+      const id = env.REPO_RADAR_ACTIVITY_ID;
+      worker = { id, post: (p) => h.post({ ...p, attemptId: id, channel: h.channel }), end: () => child.exit(1) };
+    } else {
+      worker = h.scheduledWorker();
+    }
+    worker.post({ type: 'sync-lifecycle', phase: 'syncing' });
+    worker.post({ type: 'sync-roster', repos: [repo, queued].map((name) => ({ name, color: 'cyan' })) });
+    const win = h.openWindow();
+    assert.deepEqual(win.rows(), { [repo]: 'Waiting...', [queued]: 'Waiting...' });
+
+    const snapshot = {
+      attemptId: worker.id, channel: h.channel, repo, queuedRepos: [queued], stage: 'chunks',
+      chunk: 7, chunkTotal: 23, savedChunks: 5, startedAt: (h.clock.now() - 30_000) / 1000,
+    };
+    const file = path.join(h.home, '.config', 'repo-radar', `rebuild-progress-${h.channel}.json`);
+    const write = (data) => fs.writeFileSync(file, JSON.stringify(data));
+    const post = (status, percent) => worker.post({ type: 'progress', repo: queued, status, percent, color: 'cyan' });
+    write({ ...snapshot, attemptId: 'old-attempt' });
+    post('Fetching', 20);
+    assert.equal(win.rows()[queued], 'Fetching');
+    write({ ...snapshot, channel: 'dev' });
+    post('Updating', 40);
+    assert.equal(win.rows()[queued], 'Updating');
+
+    write(snapshot);
+    post('Fetched', 50);
+    assert.deepEqual(win.rows(), {
+      [repo]: 'Chunk 7 of 23 · 0 min elapsed · Resumed · 5 saved chunks',
+      [queued]: 'Waiting for one/api full rebuild',
+    });
+    assert.equal(win.doc.getElementById(`repo-${queued}`).querySelector('.repo-progress-bar').style.width, '50%');
+    assert.equal(win.doc.getElementById('repos-running').textContent, '1');
+
+    h.clock.tick(15_000);
+    h.closeWindow();
+    const reopened = h.openWindow();
+    assert.equal(reopened.rows()[repo], 'Chunk 7 of 23 · 0 min elapsed · Resumed · 5 saved chunks');
+    h.clock.tick(14_799);
+    assert.match(reopened.rows()[repo], /0 min elapsed/);
+    h.clock.tick(1);
+    assert.match(reopened.rows()[repo], /1 min elapsed/);
+    post('✗ Sync failed', 100);
+    assert.equal(reopened.rows()[queued], '✗ Sync failed');
+    worker.post({ type: 'progress', repo, status: 'Done', percent: 100, color: 'cyan' });
+    assert.equal(reopened.rows()[repo], 'Done ✓', 'the file still exists, but the active repo is terminal');
+    worker.end('failed');
+    h.closeWindow();
+  }
+});
+
+test('rebuild text follows the current queue and one wall-clock timer through updates and clears', (t) => {
+  makeHarness(t); // isolates renderer logging
+  const clock = makeClock();
+  const win = loadRenderer(clock);
+  const repo = 'owner/<b>literal</b>';
+  const queued = 'other/api';
+  const next = 'other/web';
+  const begin = () => win.deliver('sync-started', {
+    total: 3, repos: [repo, queued, next].map((name) => ({ name })),
+  });
+  const snapshot = {
+    attemptId: 'current', channel: 'stable', repo, queuedRepos: [queued], stage: 'chunks',
+    chunk: 2, chunkTotal: 3, savedChunks: 1, startedAt: (clock.now() - 59_500) / 1000,
+  };
+  const progress = (data) => win.deliver('rebuild-progress', data);
+  const row = (name, status, percent = 30) => win.deliver('progress-update', { repo: name, status, percent });
+  const status = (name) => win.doc.getElementById(`repo-${name}`).querySelector('.repo-progress-status');
+  begin();
+  progress(snapshot);
+  progress(snapshot);
+  assert.equal(clock.pending(), 1);
+  assert.equal(status(queued).textContent, `Waiting for ${repo} full rebuild`);
+  assert.equal(status(queued).querySelector('b'), null);
+  row(queued, 'Fetched');
+  assert.equal(win.rows()[queued], `Waiting for ${repo} full rebuild`);
+  clock.tick(500);
+  assert.equal(win.rows()[repo], 'Chunk 2 of 3 · 1 min elapsed · Resumed · 1 saved chunk');
+  clock.suspend(179_000);
+  clock.tick(0);
+  assert.match(win.rows()[repo], /3 min elapsed/);
+  assert.equal(clock.pending(), 1);
+  clock.tick(1_000);
+  assert.match(win.rows()[repo], /4 min elapsed/);
+
+  progress({ ...snapshot, stage: 'combining', queuedRepos: [next] });
+  assert.equal(win.rows()[repo], 'Combining summaries · 4 min elapsed · Resumed · 1 saved chunk');
+  assert.equal(win.rows()[queued], 'Fetched');
+  row(next, '✗ fetch failed', 60);
+  assert.equal(win.rows()[next], '✗ fetch failed');
+  row(queued, 'Merging');
+  progress({ ...snapshot, queuedRepos: [queued, next] });
+  row(repo, 'Done', 100);
+  progress(snapshot); // an older snapshot can still be present after the ordinary progress event
+  assert.equal(win.rows()[repo], 'Done ✓');
+  assert.equal(win.rows()[queued], 'Merging');
+  assert.equal(clock.pending(), 0);
+
+  const newRebuild = {
+    ...snapshot, repo: queued, stage: 'single', queuedRepos: [],
+    savedChunks: 0, startedAt: (clock.now() + 500) / 1000,
+  };
+  progress(newRebuild);
+  assert.equal(win.rows()[queued], 'Rebuilding summary · 0 min elapsed');
+  progress(null);
+  assert.equal(win.rows()[queued], 'Merging');
+  assert.equal(clock.pending(), 0);
+
+  progress(newRebuild);
+  win.doc.getElementById('stop-sync-btn').listeners.click();
+  assert.ok(win.sent.includes('stop-sync'));
+  assert.equal(win.rows()[queued], 'Merging');
+  assert.equal(clock.pending(), 0);
+
+  for (const clear of [
+    () => win.deliver('sync-state', { phase: 'finished', outcome: 'failed' }),
+    () => win.deliver('sync-complete', { total: 3 }),
+    begin,
+    () => win.deliver('sync-refused', { reason: 'busy' }),
+  ]) {
+    progress(newRebuild);
+    assert.equal(clock.pending(), 1);
+    clear();
+    assert.equal(clock.pending(), 0);
+  }
+
+  // Unknown roster: the rebuild snapshot can already be present when ordinary progress adds a row.
+  win.deliver('sync-started', { rosterKnown: false });
+  progress({ ...newRebuild, attemptId: 'new', queuedRepos: [next] });
+  row(next, 'Queued update');
+  assert.equal(win.rows()[next], `Waiting for ${queued} full rebuild`);
+  win.unload();
+  assert.equal(clock.pending(), 0);
+});
+
+test('non-fatal rebuild notices preserve progress and do not count as errors', (t) => {
+  makeHarness(t); // isolates renderer logging
+  const clock = makeClock();
+  const win = loadRenderer(clock);
+  const repo = 'owner/api';
+  const queued = 'owner/next';
+  win.deliver('sync-started', { total: 2, repos: [{ name: repo }, { name: queued }] });
+  win.deliver('rebuild-progress', {
+    repo, queuedRepos: [queued], stage: 'chunks', chunk: 2, chunkTotal: 3, savedChunks: 0,
+    startedAt: clock.now() / 1000,
+  });
+  const card = win.doc.getElementById(`repo-${repo}`);
+  const bar = card.querySelector('.repo-progress-bar');
+  const name = card.querySelector('.repo-progress-name');
+  const errors = win.doc.getElementById('repos-errors');
+
+  const checkpoint = '🔎 Could not read the full rebuild checkpoint (PermissionError); building without it';
+  win.deliver('progress-update', { repo, status: checkpoint, percent: 20, color: 'cyan' });
+  assert.equal(win.rows()[repo], 'Chunk 2 of 3 · 0 min elapsed');
+  assert.equal(win.rows()[queued], 'Waiting for owner/api full rebuild');
+  assert.equal(clock.pending(), 1);
+  assert.equal(errors.textContent, '0');
+  assert.equal(bar.style.backgroundColor, '#11a8cd');
+  assert.equal(name.style.color, '#11a8cd');
+
+  const published = '✓ metadata rebuilt ($0.1234); attempt state not saved (OSError: [Errno 28] No space left on device)';
+  win.deliver('progress-update', { repo, status: published, percent: 100, color: 'yellow' });
+  assert.equal(win.rows()[repo], published);
+  assert.equal(win.rows()[queued], 'Waiting...');
+  assert.equal(clock.pending(), 0);
+  assert.equal(errors.textContent, '0');
+  assert.equal(win.doc.getElementById('repos-completed').textContent, '1');
+  assert.ok(card.classList.contains('complete'));
+  assert.equal(bar.style.backgroundColor, '#0dbc79');
+  assert.equal(name.style.color, '#0dbc79');
+});
 
 test('a network wait that starts while the window is closed is still shown, and so is its timeout', (t) => {
   const h = makeHarness(t);

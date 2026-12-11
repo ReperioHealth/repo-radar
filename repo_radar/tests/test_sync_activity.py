@@ -488,7 +488,7 @@ def test_a_degraded_repo_maps_to_succeeded_with_warnings(monkeypatch, tmp_path):
     counting a degraded output as "generated"). This isolates the TAIL wiring under test
     (does a degraded run really finalize succeeded-with-warnings?) from the real chunking/LLM
     machinery, which is out of scope for Task 2.6 and already has its own test coverage."""
-    def _fake_degraded(task_data, session, args, ctx):
+    def _fake_degraded(task_data, session, args, ctx, **_kwargs):
         with ctx.stats_lock:
             ctx.stats['metadata_generated'] += 1
             ctx.stats['degraded'] = ctx.stats.get('degraded', 0) + 1

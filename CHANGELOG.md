@@ -6,7 +6,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+- The Progress window shows the active full rebuild's stage, elapsed time, and any saved chunks it resumed. Waiting repositories show the full name of the rebuild they are waiting for. Status text wraps below the repository name, and progress is restored if you reopen the window during a sync.
+- GPT-6.2 Sol is available as an opt-in model in Settings.
+
 ### Fixed
+- Recoverable rebuild notices keep the Progress window's elapsed time and queue visible. If a summary is published but its rebuild record could not be saved, the window shows the repository as complete.
 - Saved GPT-5, GPT-5 mini, GPT-5 nano, o3, and o3-pro selections automatically move to supported OpenAI models.
 - Full summary rebuilds start fresh instead of resuming saved progress when Git cannot find the commit of the published summary.
 - When a full rebuild is refused, eligible daily updates run at HEAD and keep saved chunks. Rebuilds resume only at or after the published commit and save new progress after temporary checkpoint read errors.

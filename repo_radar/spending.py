@@ -504,19 +504,20 @@ def _apply_receipt(send, receipt):
         send['status'] = kind
 
 
-def stop_on_sigterm(spending, wait_seconds=0.7, exit=None):
+def stop_on_sigterm(spending, wait_seconds=0.7, exit=None, *, on_stop=None):
     """For the generation phase: on SIGTERM (the app's Stop), stop `spending` and close this process's open
     attempts on a short cleanup thread, then exit 143 at once, without waiting for provider requests or the
     worker pool. The app sends SIGKILL a second after Stop, so cleanup that can't finish in `wait_seconds`
     leaves the durable holds as they were. A context manager; the previous handler comes back on exit. Only
-    the main thread can install it; elsewhere it does nothing."""
+    the main thread can install it; elsewhere it does nothing. Optional `on_stop` runs before exit,
+    after any spending cleanup has had its time."""
     import signal
     import threading
     exit = exit or os._exit
 
     @contextlib.contextmanager
     def installed():
-        if spending is None or threading.current_thread() is not threading.main_thread():
+        if (spending is None and on_stop is None) or threading.current_thread() is not threading.main_thread():
             yield
             return
 
@@ -526,10 +527,13 @@ def stop_on_sigterm(spending, wait_seconds=0.7, exit=None):
                       file=sys.stderr, flush=True)
 
         def handle(signum, _frame):
-            spending.request_stop()   # first, before the cleanup waits for any lock
-            worker = threading.Thread(target=cleanup, name='spending-stop', daemon=True)
-            worker.start()
-            worker.join(wait_seconds)
+            if spending is not None:
+                spending.request_stop()   # first, before the cleanup waits for any lock
+                worker = threading.Thread(target=cleanup, name='spending-stop', daemon=True)
+                worker.start()
+                worker.join(wait_seconds)
+            if on_stop is not None:
+                on_stop()
             exit(128 + signum)
 
         previous = signal.signal(signal.SIGTERM, handle)
