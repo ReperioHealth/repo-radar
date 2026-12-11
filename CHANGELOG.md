@@ -7,7 +7,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 ## [Unreleased]
 
 ### Added
-- Repo Radar keeps track of the active full rebuild and the repositories waiting for it, so that progress data is available when the Progress window reopens during a sync.
+- The Progress window shows the active full rebuild's stage, elapsed time, and any saved chunks it resumed. Waiting repositories show the full name of the rebuild they are waiting for. Status text wraps below the repository name, and progress is restored if you reopen the window during a sync.
 
 ### Fixed
 - Full summary rebuilds start fresh instead of resuming saved progress when Git cannot find the commit of the published summary.
