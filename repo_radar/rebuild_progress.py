@@ -5,13 +5,14 @@ import logging
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 from repo_radar.metadata import write_text_atomic
 
 
 class RebuildProgress:
     def __init__(self, config_dir, attempt_id, channel, clock=time.time):
-        self.path = config_dir / f'rebuild-progress-{channel}.json'
+        self.path = Path(config_dir) / f'rebuild-progress-{channel}.json'
         self.attempt_id = attempt_id
         self.channel = channel
         self._clock = clock
@@ -39,7 +40,7 @@ class RebuildProgress:
                 try:
                     self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     write_text_atomic(self.path, json.dumps(payload), mode=0o600)
-                except OSError as exc:
+                except Exception as exc:
                     if not self._write_warned:
                         self._write_warned = True
                         logging.getLogger(__name__).warning('Could not write rebuild progress (%s)', type(exc).__name__)

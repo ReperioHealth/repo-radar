@@ -124,7 +124,9 @@ function escapeHtml(text) {
 }
 
 function isRepoError(status) {
-    return /✗|error|failed/i.test(status);
+    // Success and progress notices can include details about a recoverable error.
+    if (status.startsWith('✓') || status.startsWith('🔎')) return false;
+    return status.includes('✗') || status.includes('error') || status.includes('failed');
 }
 
 function isTerminalRepo(state) {
@@ -149,7 +151,9 @@ function renderRepoStatus(repoName, elapsedMs) {
                 single: 'Rebuilding summary'
             }[stage];
             const minutes = Math.max(0, Math.floor((elapsedMs ?? rebuildElapsedMs()) / MINUTE_MS));
-            const resumed = savedChunks > 0 && stage !== 'single' ? ` · Resumed · ${savedChunks} saved chunks` : '';
+            const resumed = savedChunks > 0 && stage !== 'single'
+                ? ` · Resumed · ${savedChunks} saved chunk${savedChunks === 1 ? '' : 's'}`
+                : '';
             statusEl.textContent = `${stageText} · ${minutes} min elapsed${resumed}`;
             return;
         }

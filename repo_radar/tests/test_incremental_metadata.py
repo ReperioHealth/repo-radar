@@ -3532,7 +3532,8 @@ def test_every_opted_in_failure_is_reported_and_keeps_the_document(monkeypatch, 
     elif failure == 'state_write':
         monkeypatch.setattr(im, 'write_state', lambda *a: (_ for _ in ()).throw(OSError(28, 'No space left on device')))
     elif failure == 'worker_exception':
-        monkeypatch.setattr(S, 'generate_repo_metadata', lambda *a: (_ for _ in ()).throw(RuntimeError('worker broke')))
+        monkeypatch.setattr(S, 'generate_repo_metadata',
+                            lambda *a, **kwargs: (_ for _ in ()).throw(RuntimeError('worker broke')))
     else:
         shutil.rmtree(origin)
 

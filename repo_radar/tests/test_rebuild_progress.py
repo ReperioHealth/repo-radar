@@ -1,7 +1,11 @@
 import json
 import os
 import stat
+from types import SimpleNamespace
 
+import pytest
+
+from repo_radar import summary_pipeline
 from repo_radar.modes import sync
 from repo_radar.rebuild_progress import RebuildProgress
 from repo_radar.tests.test_incremental_metadata import (
@@ -59,13 +63,14 @@ def test_rebuild_progress_is_private_exact_and_cleared_on_failure_and_success(mo
     assert snapshots[1::2] == [0o600] * 5
 
 
-def test_rebuild_progress_write_error_does_not_fail_metadata(monkeypatch, tmp_path, caplog):
+@pytest.mark.parametrize('error_type', [PermissionError, RuntimeError])
+def test_rebuild_progress_write_error_does_not_fail_metadata(monkeypatch, tmp_path, caplog, error_type):
     path, run = _metadata_worker(monkeypatch, tmp_path)
     replace = os.replace
 
     def unavailable(source, dest):
         if dest == path:
-            raise PermissionError('progress write unavailable')
+            raise error_type('progress write unavailable')
         return replace(source, dest)
 
     monkeypatch.setattr(os, 'replace', unavailable)
@@ -85,7 +90,7 @@ def test_started_at_is_captured_when_each_rebuild_starts(tmp_path):
         calls.append('tick')
         return stamps[len(calls) - 1]
 
-    progress = RebuildProgress(tmp_path, 'test-attempt', 'dev', clock=clock)
+    progress = RebuildProgress(str(tmp_path), 'test-attempt', 'dev', clock=clock)
     assert calls == []
     path = tmp_path / 'rebuild-progress-dev.json'
     stages = (
@@ -110,3 +115,17 @@ def test_started_at_is_captured_when_each_rebuild_starts(tmp_path):
     assert run_rebuild('o/first') == [stamps[0]] * len(stages)
     assert run_rebuild('o/second') == [stamps[1]] * len(stages)
     assert calls == ['tick', 'tick']
+
+
+def test_chunk_progress_uses_the_request_being_sent():
+    build = summary_pipeline.FullBuild(FULL, [], GEMINI, None, SimpleNamespace(extra={}))
+    reported = []
+    build.report_progress = lambda *details: reported.append(details)
+    requests = [
+        build.map_item(summary_pipeline.Chunk(
+            i, 2, [], summary_pipeline.Prepared('chunk', f'c{i}', None, 100, 1000, 10, 60, 100)))
+        for i in (1, 2)
+    ]
+    for request in requests:
+        build.executor.before_send(request)
+    assert reported == [('chunks', 1, 2, 0), ('chunks', 2, 2, 0)]

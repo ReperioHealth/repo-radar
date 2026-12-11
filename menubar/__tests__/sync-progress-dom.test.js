@@ -442,7 +442,7 @@ test('rebuild text follows the current queue and one wall-clock timer through up
   row(queued, 'Fetched');
   assert.equal(win.rows()[queued], `Waiting for ${repo} full rebuild`);
   clock.tick(500);
-  assert.equal(win.rows()[repo], 'Chunk 2 of 3 · 1 min elapsed · Resumed · 1 saved chunks');
+  assert.equal(win.rows()[repo], 'Chunk 2 of 3 · 1 min elapsed · Resumed · 1 saved chunk');
   clock.suspend(179_000);
   clock.tick(0);
   assert.match(win.rows()[repo], /3 min elapsed/);
@@ -451,10 +451,10 @@ test('rebuild text follows the current queue and one wall-clock timer through up
   assert.match(win.rows()[repo], /4 min elapsed/);
 
   progress({ ...snapshot, stage: 'combining', queuedRepos: [next] });
-  assert.equal(win.rows()[repo], 'Combining summaries · 4 min elapsed · Resumed · 1 saved chunks');
+  assert.equal(win.rows()[repo], 'Combining summaries · 4 min elapsed · Resumed · 1 saved chunk');
   assert.equal(win.rows()[queued], 'Fetched');
-  row(next, 'Failed to fetch', 60);
-  assert.equal(win.rows()[next], 'Failed to fetch');
+  row(next, '✗ fetch failed', 60);
+  assert.equal(win.rows()[next], '✗ fetch failed');
   row(queued, 'Merging');
   progress({ ...snapshot, queuedRepos: [queued, next] });
   row(repo, 'Done', 100);
@@ -498,6 +498,43 @@ test('rebuild text follows the current queue and one wall-clock timer through up
   assert.equal(win.rows()[next], `Waiting for ${queued} full rebuild`);
   win.unload();
   assert.equal(clock.pending(), 0);
+});
+
+test('non-fatal rebuild notices preserve progress and do not count as errors', (t) => {
+  makeHarness(t); // isolates renderer logging
+  const clock = makeClock();
+  const win = loadRenderer(clock);
+  const repo = 'owner/api';
+  const queued = 'owner/next';
+  win.deliver('sync-started', { total: 2, repos: [{ name: repo }, { name: queued }] });
+  win.deliver('rebuild-progress', {
+    repo, queuedRepos: [queued], stage: 'chunks', chunk: 2, chunkTotal: 3, savedChunks: 0,
+    startedAt: clock.now() / 1000,
+  });
+  const card = win.doc.getElementById(`repo-${repo}`);
+  const bar = card.querySelector('.repo-progress-bar');
+  const name = card.querySelector('.repo-progress-name');
+  const errors = win.doc.getElementById('repos-errors');
+
+  const checkpoint = '🔎 Could not read the full rebuild checkpoint (PermissionError); building without it';
+  win.deliver('progress-update', { repo, status: checkpoint, percent: 20, color: 'cyan' });
+  assert.equal(win.rows()[repo], 'Chunk 2 of 3 · 0 min elapsed');
+  assert.equal(win.rows()[queued], 'Waiting for owner/api full rebuild');
+  assert.equal(clock.pending(), 1);
+  assert.equal(errors.textContent, '0');
+  assert.equal(bar.style.backgroundColor, '#11a8cd');
+  assert.equal(name.style.color, '#11a8cd');
+
+  const published = '✓ metadata rebuilt ($0.1234); attempt state not saved (OSError: [Errno 28] No space left on device)';
+  win.deliver('progress-update', { repo, status: published, percent: 100, color: 'yellow' });
+  assert.equal(win.rows()[repo], published);
+  assert.equal(win.rows()[queued], 'Waiting...');
+  assert.equal(clock.pending(), 0);
+  assert.equal(errors.textContent, '0');
+  assert.equal(win.doc.getElementById('repos-completed').textContent, '1');
+  assert.ok(card.classList.contains('complete'));
+  assert.equal(bar.style.backgroundColor, '#0dbc79');
+  assert.equal(name.style.color, '#0dbc79');
 });
 
 test('a network wait that starts while the window is closed is still shown, and so is its timeout', (t) => {

@@ -142,7 +142,8 @@ Node = namedtuple('Node', 'id pages files note text')
 # A request ready to send: `tokens` is its counted input, which must fit `limit`; `output` is the output it
 # asks for; `reserve_tokens` is the input its cost reservation prices, which can be more than was counted.
 # rough: the count is preflight's characters / 3 stand-in for a failed tokenizer, which runs high.
-Prepared = namedtuple('Prepared', 'stage id request tokens limit output seconds reserve_tokens rough', defaults=(False,))
+Prepared = namedtuple('Prepared', 'stage id request tokens limit output seconds reserve_tokens rough chunk_position',
+                      defaults=(False, None))
 Quote = namedtuple('Quote', 'total_usd map_calls merge_calls edit_turns map_input_tokens edit_base_tokens '
                             'pages diff_pages omission_pages')
 
@@ -1094,7 +1095,8 @@ class FullBuild:
         if self.report_progress is None:
             return
         if item.stage == 'chunk':
-            self.report_progress('chunks', self.record['chunk'], self.record['chunks'], self.saved_chunk_count)
+            index, total = item.chunk_position
+            self.report_progress('chunks', index, total, self.saved_chunk_count)
         elif item.stage == 'single':
             self.report_progress('single', 1, 1, 0)
 
@@ -1253,7 +1255,8 @@ class FullBuild:
     # ---- the driver's hooks ----------------------------------------------------------------------
 
     def map_item(self, chunk):
-        return self._start(chunk.item, chunk.index, chunk.total)
+        item = chunk.item._replace(chunk_position=(chunk.index, chunk.total))
+        return self._start(item, chunk.index, chunk.total)
 
     def map_node(self, chunk, _item, turn):
         text = self._text(turn)
