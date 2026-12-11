@@ -27,6 +27,8 @@ const MODEL_TIERS = {
     'gpt-6.1-sol', 'gpt-6-sol', 'gpt-5.6-sol', 'gpt-5.5', 'gpt-5.4', 'gpt-5.2', 'gpt-5.1', 'gpt-5',
     'gpt-4.1', 'gpt-4o', 'o3', 'o1', 'o1-preview',
   ],
+  // Keep GPT-6.2 Sol opt-in and leave GPT-6.1 Sol as the Sol migration target.
+  'openai-sol-manual': ['gpt-6.2-sol'],
   'openai-astra': [
     'gpt-6-astra',
   ],
@@ -122,6 +124,7 @@ const MODEL_CAPS = {
   'gpt-6-luna': { max_input: 922000, max_output: 128000 },
   'gpt-6-sol': { max_input: 922000, max_output: 128000 },
   'gpt-6.1-sol': { max_input: 922000, max_output: 128000 },
+  'gpt-6.2-sol': { max_input: 922000, max_output: 128000 },
   'gpt-6.1-terra': { max_input: 922000, max_output: 128000 },
   'o3': { max_input: 200000, max_output: 100000 },
   'o3-pro': { max_input: 200000, max_output: 100000 },

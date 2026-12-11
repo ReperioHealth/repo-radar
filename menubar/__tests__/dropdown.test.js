@@ -13,7 +13,7 @@ assert.strictEqual(groups, 6, `expected 6 optgroups, got ${groups}`);
 
 const EXPECTED = [
   'claude-sonnet-5-5','claude-opus-5-5','claude-haiku-5-5','gemini/gemini-3.8-flash','gemini/gemini-3.5-flash-lite',
-  'gpt-6.1-sol','gpt-6.1-terra','gpt-6-luna',
+  'gpt-6.1-sol','gpt-6.2-sol','gpt-6.1-terra','gpt-6-luna',
   'claude-fable-5-1','gpt-6-astra','gemini/gemini-4-argon',
   'claude-sonnet-5','claude-opus-5','claude-fable-5','claude-opus-4-8','claude-opus-4-7','claude-sonnet-4-6','claude-haiku-4-5',
   'gemini/gemini-3.6-flash','gemini/gemini-3.1-flash-lite','gemini/gemini-3.1-pro-preview','gemini/gemini-2.5-pro','gemini/gemini-2.5-flash',
@@ -25,7 +25,6 @@ assert.strictEqual(values.length, EXPECTED.length, `expected ${EXPECTED.length} 
 assert.deepStrictEqual(values.slice().sort(), EXPECTED.slice().sort(), 'dropdown value set mismatch');
 for (const v of values) assert.ok(KNOWN_MODEL_IDS.has(v), `dropdown value not in KNOWN_MODEL_IDS: ${v}`);
 assert.ok(EXPECTED.includes(DEFAULT_MODEL), 'DEFAULT_MODEL must be a dropdown option');
-// default selected
-const defOpt = selBody.match(new RegExp(`<option value="${DEFAULT_MODEL}"[^>]*selected`));
-assert.ok(defOpt, `DEFAULT_MODEL (${DEFAULT_MODEL}) must be the pre-selected option`);
+const selected = [...selBody.matchAll(/<option value="([^"]+)"[^>]*\bselected\b/g)].map(m => m[1]);
+assert.deepStrictEqual(selected, [DEFAULT_MODEL], 'only the default model should be pre-selected');
 console.log(`dropdown OK: ${values.length} options, ${groups} groups,`, DEFAULT_MODEL, 'selected');

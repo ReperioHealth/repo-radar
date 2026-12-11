@@ -42,6 +42,7 @@ MODEL_CAPS = {
     "gemini/gemini-flash-latest": ModelCaps(1048576, 1048576, 65536, "local", _GEM, "2026-10-27"),
     "gemini/gemini-flash-lite-latest": ModelCaps(1048576, 1048576, 65536, "local", _GEM, "2026-10-27"),
     "gpt-6.1-sol": ModelCaps(1050000, 922000, 128000, "local", _OPE, "2026-10-27"),
+    "gpt-6.2-sol": ModelCaps(1050000, 922000, 128000, "local", f"{_OPE}/gpt-6.2-sol", "2026-12-10"),
     "gpt-6.1-terra": ModelCaps(1050000, 922000, 128000, "local", _OPE, "2026-10-27"),
     "gpt-6-luna": ModelCaps(1050000, 922000, 128000, "local", _OPE, "2026-10-27"),
     "gpt-6-astra": ModelCaps(1050000, 922000, 128000, "local", _OPE, "2026-10-27"),

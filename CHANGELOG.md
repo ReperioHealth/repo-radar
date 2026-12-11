@@ -8,6 +8,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 - The Progress window shows the active full rebuild's stage, elapsed time, and any saved chunks it resumed. Waiting repositories show the full name of the rebuild they are waiting for. Status text wraps below the repository name, and progress is restored if you reopen the window during a sync.
+- GPT-6.2 Sol is available as an opt-in model in Settings.
 
 ### Fixed
 - Full summary rebuilds start fresh instead of resuming saved progress when Git cannot find the commit of the published summary.
