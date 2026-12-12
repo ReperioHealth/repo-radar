@@ -34,6 +34,7 @@ const { ACTIVITY_WEB_PREFERENCES } = require('./activity/window-options');
 const activityRead = require('./activity/read');
 // The per-attempt progress view (phase/outcome per channel) the progress window replays.
 const syncState = require('./sync-state');
+const { sendRebuildProgress } = require('./rebuild-progress');
 const { updateCheckFailureDialog } = require('./update-check');
 const activityLease = require('./activity/lease');
 const activityPaths = require('./activity/paths');
@@ -146,6 +147,7 @@ app.on('second-instance', (event, commandLine, workingDirectory) => {
 });
 const STATUS_FILE = path.join(process.env.HOME, '.config', 'repo-radar', 'status.json');
 const CONFIG_DIR = path.join(process.env.HOME, '.config', 'repo-radar');
+const REBUILD_PROGRESS_FILE = runtimeChannel && path.join(CONFIG_DIR, `rebuild-progress-${runtimeChannel}.json`);
 
 const OLD_CONFIG_DIR = path.join(process.env.HOME, '.config', 'sync-pristine-repos');
 
@@ -372,6 +374,14 @@ function viewPermitsSummary(view) {
     && view.stats);
 }
 
+function sendRebuildProgressToWindow(win, view = undefined) {
+  if (!REBUILD_PROGRESS_FILE || !win || win.isDestroyed() || !win.webContents || win.webContents.isLoading()) return;
+  if (refusedWindows.has(win)) return;
+  const shown = view === undefined ? currentSyncView() : view;
+  const cancelling = syncCancelledByUser && currentSyncProcess?._attemptId === shown?.attemptId;
+  sendRebuildProgress(win.webContents, REBUILD_PROGRESS_FILE, runtimeChannel, cancelling ? null : shown);
+}
+
 // Present the current attempt in the progress window, if one is open, loaded and not holding a
 // startup refusal: the heading and Stop (`sync-state`, the only run presentation the window
 // takes) and, when the view permits it, the completion summary -- re-sent each time, so stats
@@ -381,6 +391,7 @@ function sendSyncStateToWindow(win = logWindow, view = undefined) {
   if (!win || win.isDestroyed() || !win.webContents || win.webContents.isLoading()) return;
   if (refusedWindows.has(win)) return;
   const shown = view === undefined ? currentSyncView() : view;
+  sendRebuildProgressToWindow(win, shown);
   if (!shown) return;
   win.webContents.send('sync-state', shown);
   if (viewPermitsSummary(shown)) win.webContents.send('sync-complete', shown.stats);
@@ -2097,6 +2108,11 @@ function showLogWindow() {
   // Bound to THIS window: if it was closed and another opened within the delay, this replay is
   // not the new window's to give.
   const replayWindow = logWindow;
+  const refreshRebuildProgress = () => sendRebuildProgressToWindow(replayWindow);
+  if (REBUILD_PROGRESS_FILE) {
+    // Watch the path so atomic replacement and removal both trigger a fresh read.
+    fs.watchFile(REBUILD_PROGRESS_FILE, { persistent: false, interval: 500 }, refreshRebuildProgress);
+  }
   logWindow.webContents.once('did-finish-load', () => {
     setTimeout(() => {
       if (logWindow !== replayWindow || replayWindow.isDestroyed()) return;
@@ -2115,6 +2131,7 @@ function showLogWindow() {
   });
   
   logWindow.on('closed', () => {
+    if (REBUILD_PROGRESS_FILE) fs.unwatchFile(REBUILD_PROGRESS_FILE, refreshRebuildProgress);
     logWindow = null;
   });
 }

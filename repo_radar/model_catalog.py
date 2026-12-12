@@ -42,6 +42,7 @@ MODEL_CAPS = {
     "gemini/gemini-flash-latest": ModelCaps(1048576, 1048576, 65536, "local", _GEM, "2026-10-27"),
     "gemini/gemini-flash-lite-latest": ModelCaps(1048576, 1048576, 65536, "local", _GEM, "2026-10-27"),
     "gpt-6.1-sol": ModelCaps(1050000, 922000, 128000, "local", _OPE, "2026-10-27"),
+    "gpt-6.2-sol": ModelCaps(1050000, 922000, 128000, "local", f"{_OPE}/gpt-6.2-sol", "2026-12-10"),
     "gpt-6.1-terra": ModelCaps(1050000, 922000, 128000, "local", _OPE, "2026-10-27"),
     "gpt-6-luna": ModelCaps(1050000, 922000, 128000, "local", _OPE, "2026-10-27"),
     "gpt-6-astra": ModelCaps(1050000, 922000, 128000, "local", _OPE, "2026-10-27"),
@@ -59,15 +60,10 @@ MODEL_CAPS = {
     "gpt-5.2": ModelCaps(400000, 272000, 128000, "local", _OPE, "2026-10-27"),
     "gpt-5.2-pro": ModelCaps(400000, 272000, 128000, "local", _OPE, "2026-10-27"),
     "gpt-5.1": ModelCaps(400000, 272000, 128000, "local", _OPE, "2026-10-27"),
-    "gpt-5": ModelCaps(400000, 272000, 128000, "local", _OPE, "2026-10-27"),
-    "gpt-5-mini": ModelCaps(400000, 272000, 128000, "local", _OPE, "2026-10-27"),
-    "gpt-5-nano": ModelCaps(400000, 272000, 128000, "local", _OPE, "2026-10-27"),
     "gpt-4.1": ModelCaps(1047576, 1047576, 32768, "local", _OPE, "2026-10-27"),
     "gpt-4.1-mini": ModelCaps(1047576, 1047576, 32768, "local", _OPE, "2026-10-27"),
     "gpt-4o": ModelCaps(128000, 128000, 16384, "local", _OPE, "2026-10-27"),
     "gpt-4o-mini": ModelCaps(128000, 128000, 16384, "local", _OPE, "2026-10-27"),
-    "o3": ModelCaps(200000, 200000, 100000, "local", _OPE, "2026-10-27"),
-    "o3-pro": ModelCaps(200000, 200000, 100000, "local", _OPE, "2026-10-27"),
 }
 HEADROOM_FRACTION = 0.01
 def get_caps(model): return MODEL_CAPS.get(model)

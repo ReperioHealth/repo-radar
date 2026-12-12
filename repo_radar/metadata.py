@@ -191,8 +191,8 @@ _REDACTIONS = (
     (re.compile(r'\bsk-(?:ant-)?[A-Za-z0-9_\-]{20,}\b'), '[REDACTED api key]'),
     (re.compile(r'\bxox[abposr]-[A-Za-z0-9-]{10,}\b'), '[REDACTED slack token]'),
     (re.compile(r'\b(?:Bearer|Basic)\s+[A-Za-z0-9._\-+/=]{20,}'), '[REDACTED authorization]'),
-    (re.compile(r'(?i)\b((?:api[_-]?key|secret|password|passwd|token|access[_-]?key)'
-                r'\s*[:=]\s*)(["\']?)[^\s"\'<>,;]{8,}\2'), r'\1[REDACTED]'),
+    (re.compile(r'(?i)\b((?:[a-z0-9]+[_-]+)*(?:api[_-]?key|secret|password|passwd|token|access[_-]?key)'
+                r'["\']?[ \t]*[:=][ \t]*)(?:"[^"\r\n]{8,}"|\'[^\'\r\n]{8,}\'|[^\s"\'<>,;]{8,})'), r'\1[REDACTED]'),
 )
 
 
@@ -335,14 +335,14 @@ def rebuild_waiting_label(state, document_text, info):
     return f"rebuild waiting: {waiting}"
 
 
-def write_text_atomic(path, text):
+def write_text_atomic(path, text, *, mode=0o644):
     """Replace `path` with `text` via a sibling temporary file, so readers see old or new, never part."""
     path = Path(path)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix='.tmp')
     try:
         with os.fdopen(fd, 'w') as handle:
             handle.write(text)
-        os.chmod(tmp, 0o644)
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         try:

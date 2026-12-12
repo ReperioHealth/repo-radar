@@ -196,6 +196,18 @@ def test_a_known_charge_survives_failed_writes_and_the_close_recovers_it(tmp_pat
         budget.hold.reserve([1])   # broken for good, even after recovery
 
 
+def test_stop_runs_cleanup_without_a_spending_record():
+    import signal
+
+    previous = signal.getsignal(signal.SIGTERM)
+    events = []
+    with sp.stop_on_sigterm(None, exit=events.append, on_stop=lambda: events.append('stop')):
+        assert signal.getsignal(signal.SIGTERM) is not previous
+        signal.raise_signal(signal.SIGTERM)
+    assert events == ['stop', 143]
+    assert signal.getsignal(signal.SIGTERM) is previous
+
+
 def test_stop_closes_this_process_holds_and_exits_without_waiting_for_the_provider(tmp_path):
     """The production Stop handler and worker arrangement: a $40 hold with a $1 request in flight to a
     provider that never answers. SIGTERM ends the process at once with 143; the attempt is closed with the $1
